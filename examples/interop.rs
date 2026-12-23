@@ -22,7 +22,7 @@ use eventferry::kafka::{KafkaConfig, KafkaPublisher};
 use eventferry::postgres::{
     PostgresStore, create_migration_sql, create_notify_trigger_sql, create_retention_index_sql,
 };
-use eventferry::{BoxError, OutboxMessage, OutboxRecord, PublishError, Relay, RelayHooks};
+use eventferry::{BoxError, OutboxMessage, OutboxRecord, Relay, RelayHooks};
 use serde::Deserialize;
 use sqlx::postgres::PgPoolOptions;
 
@@ -54,19 +54,12 @@ impl From<Input> for OutboxMessage {
     }
 }
 
-/// Remembers what the relay published, so the tests can tell which relay did which row,
-/// and logs what went wrong, so that a relay that cannot work says why.
+/// Remembers what the relay published, so the tests can tell which relay did which row.
 struct Report(Arc<Mutex<Vec<i64>>>);
 
 impl RelayHooks for Report {
     fn on_published(&self, record: &OutboxRecord) {
         self.0.lock().unwrap().push(record.id);
-    }
-    fn on_failed(&self, record: &OutboxRecord, error: &PublishError, will_retry: bool) {
-        tracing::warn!(record_id = record.id, will_retry, error = %error, "publish failed");
-    }
-    fn on_dead(&self, record: &OutboxRecord, error: &PublishError) {
-        tracing::warn!(record_id = record.id, error = %error, "record is dead");
     }
 }
 

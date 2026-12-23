@@ -8,6 +8,8 @@ use crate::types::{BoxError, OutboxRecord, PublishError, PublishResult, Publisha
 /// Turns a record's payload into the bytes sent as the Kafka message value.
 pub trait Serializer: Send + Sync {
     fn content_type(&self) -> &str;
+    /// The text of an error is logged and sent in the `dlq-reason` header, so keep the payload out
+    /// of it.
     fn serialize(
         &self,
         record: &OutboxRecord,
@@ -58,7 +60,8 @@ pub trait WakeSource: Send + 'static {
     fn run(self, wake: Arc<Notify>) -> impl Future<Output = ()> + Send;
 }
 
-/// Synchronous observers of the relay; every method does nothing by default.
+/// Synchronous observers of the relay; every method does nothing by default. They run inside the
+/// relay's loop: one that blocks holds it up, and one that panics ends the relay.
 #[allow(unused_variables, reason = "default bodies ignore their arguments")]
 pub trait RelayHooks: Send + Sync {
     fn on_batch_claimed(&self, count: usize) {}

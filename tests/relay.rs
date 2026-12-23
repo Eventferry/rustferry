@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::sync::{Notify, oneshot};
 
-use common::{MemoryStore, ScriptedPublisher, assert_due_in, err, ok, record};
+use common::{MemoryStore, ScriptedPublisher, assert_due_in, err, logs_of, ok, record};
 use eventferry::{
     BackoffStrategy, BoxError, OutboxRecord, PublishError, PublishErrorKind::*, PublishResult,
     PublishableMessage, Publisher, Relay, RelayHooks, RetryConfig, Serializer, WakeSource,
@@ -22,7 +22,7 @@ fn retry() -> RetryConfig {
     }
 }
 
-type Script = Vec<Result<Vec<eventferry::PublishResult>, String>>;
+type Script = Vec<Result<Vec<eventferry::PublishResult>, BoxError>>;
 
 fn fakes(records: Vec<OutboxRecord>, script: Script) -> (MemoryStore, ScriptedPublisher) {
     (MemoryStore::new(records), ScriptedPublisher::new(script))
@@ -90,7 +90,7 @@ async fn exhausted_budget_goes_to_dlq_then_dead() {
 
 #[tokio::test]
 async fn terminal_kinds_skip_retries() {
-    for kind in [Fatal, Poison, Fenced] {
+    for kind in [Fatal, Poison] {
         let (store, publisher) = fakes(vec![record(1, 0)], vec![Ok(vec![err(1, kind)])]);
         let r = relay(&store, &publisher).dlq_topic("orders.dlq");
         r.tick().await.unwrap();
@@ -111,7 +111,7 @@ async fn dead_without_dlq_topic_is_parked() {
 
 #[tokio::test]
 async fn dlq_failure_keeps_the_record_retryable() {
-    let dlq_replies = [Ok(vec![err(1, Retriable)]), Err("broker down".to_string())];
+    let dlq_replies = [Ok(vec![err(1, Retriable)]), Err("broker down".into())];
     for dlq_reply in dlq_replies {
         let (store, publisher) =
             fakes(vec![record(1, 0)], vec![Ok(vec![err(1, Fatal)]), dlq_reply]);
@@ -221,7 +221,7 @@ async fn dead_letter_copies_go_out_in_one_call() {
 async fn batch_publish_error_acknowledges_nothing() {
     let (store, publisher) = fakes(
         vec![record(1, 0), record(2, 0)],
-        vec![Err("broker down".to_string())],
+        vec![Err("broker down".into())],
     );
     let r = relay(&store, &publisher);
     assert!(r.tick().await.is_err());
@@ -229,6 +229,164 @@ async fn batch_publish_error_acknowledges_nothing() {
     assert!(store.failed.lock().unwrap().is_empty());
     assert!(store.dead.lock().unwrap().is_empty());
     assert!(store.requeued.lock().unwrap().is_empty());
+}
+
+/// The error of a `publish` that is fenced as a whole.
+fn fenced() -> BoxError {
+    err(0, Fenced).outcome.unwrap_err().into()
+}
+
+fn assert_fence(error: &BoxError) {
+    let kind = error.downcast_ref::<PublishError>().map(|e| e.kind);
+    assert_eq!(kind, Some(Fenced), "{error}");
+}
+
+#[tokio::test]
+async fn a_fence_keeps_its_records_and_is_returned() {
+    // Record 2 is on its last attempt: a fence must not use it up.
+    let (store, publisher) = fakes(
+        vec![
+            record(1, 0),
+            record(2, 4),
+            record(3, 0),
+            record(4, 0),
+            record(5, 0),
+        ],
+        vec![Ok(vec![
+            ok(1),
+            err(2, Fenced),
+            err(3, Retriable),
+            err(4, Fatal),
+            err(5, Fenced),
+        ])],
+    );
+    let events = Events::default();
+    let r = relay(&store, &publisher)
+        .dlq_topic("orders.dlq")
+        .hooks(events.clone());
+    assert_fence(&r.tick().await.unwrap_err());
+
+    let requeued = store.requeued.lock().unwrap();
+    assert_eq!(requeued.iter().map(|r| r.0).collect::<Vec<_>>(), [2, 5]);
+    assert_due_in(requeued[0].1, 1_000);
+    // Everything else is acknowledged as always.
+    assert_eq!(*store.done.lock().unwrap(), [1]);
+    let failed = store.failed.lock().unwrap();
+    assert_eq!(failed.iter().map(|r| r.0).collect::<Vec<_>>(), [3]);
+    assert_eq!(*store.dead.lock().unwrap(), [4]);
+    let sent = publisher.sent.lock().unwrap();
+    let copies: Vec<_> = sent[1].iter().map(|m| m.record_id).collect();
+    assert_eq!((sent.len(), copies), (2, vec![4]));
+    assert_eq!(
+        events.all(),
+        [
+            "claimed:5",
+            "published:1",
+            "failed:2:true",
+            "failed:3:true",
+            "failed:5:true",
+            "failed:4:false",
+            "dead:4"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_publish_fenced_as_a_whole_keeps_every_record() {
+    let (store, publisher) = fakes(vec![record(1, 0), record(2, 4)], vec![Err(fenced())]);
+    let r = relay(&store, &publisher).dlq_topic("orders.dlq");
+    assert_fence(&r.tick().await.unwrap_err());
+    let requeued = store.requeued.lock().unwrap();
+    assert_eq!(requeued.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(publisher.sent.lock().unwrap().len(), 1);
+    assert!(store.failed.lock().unwrap().is_empty());
+    assert!(store.dead.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_fence_on_the_dead_letter_copies_is_returned_too() {
+    for copies in [Ok(vec![err(1, Fenced)]), Err(fenced())] {
+        let (store, publisher) = fakes(
+            vec![record(1, 0), record(2, 0)],
+            vec![Ok(vec![err(1, Fatal), ok(2)]), copies],
+        );
+        let r = relay(&store, &publisher).dlq_topic("orders.dlq");
+        assert_fence(&r.tick().await.unwrap_err());
+        // The record itself failed, so it is acknowledged like any other without its copy.
+        assert_eq!(*store.done.lock().unwrap(), [2]);
+        assert_due_in(store.failed.lock().unwrap()[0].1, 30_000);
+        assert!(store.dead.lock().unwrap().is_empty());
+    }
+}
+
+/// `record` with a payload that must never show up in a log.
+fn secret(id: i64, attempts: i32) -> OutboxRecord {
+    let mut record = record(id, attempts);
+    record.payload = serde_json::json!({ "card": "4111-1111" });
+    record
+}
+
+#[tokio::test]
+async fn every_failure_is_logged_without_hooks() {
+    for dlq in [false, true] {
+        let logs = logs_of(async || {
+            // Records 1 and 3 are tried again, 2 without a counted attempt; 4 and 5 are given up.
+            let (store, publisher) = fakes(
+                (1..=6)
+                    .map(|id| secret(id, if id == 5 { 4 } else { 0 }))
+                    .collect(),
+                vec![Ok(vec![
+                    err(1, Retriable),
+                    err(2, Backpressure),
+                    err(3, Quota),
+                    err(4, Poison),
+                    err(5, Retriable),
+                ])],
+            );
+            let mut r = relay(&store, &publisher);
+            if dlq {
+                r = r.dlq_topic("orders.dlq");
+            }
+            r.tick().await.unwrap();
+        })
+        .await;
+
+        let failed = |id, attempts, kind, will_retry| {
+            format!(
+                " WARN eventferry::relay: publishing an event failed record_id={id} message_id=m{id} \
+                 topic=orders attempts={attempts} kind={kind} class=TestError error=boom \
+                 will_retry={will_retry}"
+            )
+        };
+        let dead = |id, attempts, kind| {
+            format!(
+                "ERROR eventferry::relay: event marked dead record_id={id} message_id=m{id} \
+                 topic=orders attempts={attempts} kind={kind} class=TestError error=boom \
+                 dead_letter_copy={dlq}"
+            )
+        };
+        let expected = [
+            " WARN eventferry::relay: the publisher returned no result for an event; its row stays \
+             claimed until the claim timeout record_id=6 message_id=m6 topic=orders"
+                .to_string(),
+            failed(1, 1, "Retriable", true),
+            failed(2, 0, "Backpressure", true),
+            failed(3, 1, "Quota", true),
+            failed(4, 1, "Poison", false),
+            dead(4, 1, "Poison"),
+            failed(5, 5, "Retriable", false),
+            dead(5, 5, "Retriable"),
+        ];
+        assert_eq!(logs.lines().collect::<Vec<_>>(), expected, "dlq {dlq}");
+        assert!(!logs.contains("4111"), "{logs}");
+    }
+}
+
+#[tokio::test]
+async fn a_batch_size_of_zero_counts_as_one() {
+    let (store, publisher) = fakes(vec![record(1, 0), record(2, 0)], vec![]);
+    let r = relay(&store, &publisher).batch_size(0);
+    assert_eq!(r.tick().await.unwrap(), 1);
 }
 
 #[derive(Clone, Default)]
@@ -338,6 +496,22 @@ async fn connect_failure_is_returned() {
     assert_eq!(result.unwrap_err().to_string(), "connect down");
     assert_eq!(store.claims.load(SeqCst), 0);
     assert_eq!(publisher.disconnects.load(SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_connect_is_logged() {
+    let logs = logs_of(async || {
+        let store = MemoryStore::new(vec![]);
+        let publisher = ScriptedPublisher::failing_connect();
+        let result = relay(&store, &publisher).run_until(pending()).await;
+        assert!(result.is_err());
+    })
+    .await;
+    assert_eq!(
+        logs,
+        "ERROR eventferry::relay: the relay could not connect its publisher and stops \
+         error=connect down\n"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -565,4 +739,56 @@ async fn polling_continues_after_the_wake_source_returned() {
     tokio::time::sleep(SECOND).await;
     assert_eq!(*store.done.lock().unwrap(), [1]);
     running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fence_ends_the_loop() {
+    let logs = logs_of(async || {
+        let log = Events::default();
+        let source = Traced {
+            log: log.clone(),
+            stays: true,
+        };
+        // The claim takes a moment, so that the wake source gets to start.
+        let delay = Duration::from_millis(10);
+        let store = MemoryStore::with_claim_delay(vec![record(1, 0), record(2, 0)], delay);
+        let inner = ScriptedPublisher::new(vec![Err(fenced())]);
+        let relay = Relay::new(store.clone(), probed(inner, &log))
+            .batch_size(1)
+            .hooks(log.clone())
+            .wake_source(source);
+        let result = tokio::time::timeout(HOUR, relay.run_until(pending())).await;
+
+        assert_fence(&result.expect("a fence ends the relay").unwrap_err());
+        assert_eq!(store.claims.load(SeqCst), 1);
+        assert_eq!(
+            log.all(),
+            [
+                "wake:started",
+                "claimed:1",
+                "failed:1:true",
+                "error",
+                "wake:dropped",
+                "disconnect"
+            ]
+        );
+    })
+    .await;
+    let line = logs.lines().find(|l| l.starts_with("ERROR"));
+    let line = line.unwrap_or_else(|| panic!("no error in {logs}"));
+    for advice in ["transactional_id", "auto_recover_from_fence", "error=boom"] {
+        assert!(line.contains(advice), "{line}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_fence_is_returned_even_if_the_disconnect_fails() {
+    let (store, publisher) = (
+        MemoryStore::new(vec![record(1, 0)]),
+        ScriptedPublisher::fenced_and_failing_disconnect(),
+    );
+    let running = relay(&store, &publisher).run_until(pending());
+    let result = tokio::time::timeout(HOUR, running).await;
+    assert_fence(&result.expect("a fence ends the relay").unwrap_err());
+    assert_eq!(publisher.disconnects.load(SeqCst), 1);
 }

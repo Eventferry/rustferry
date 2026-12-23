@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +12,9 @@ use crate::backoff::{RetryConfig, retry_delay};
 use crate::json::JsonSerializer;
 use crate::message::{build_publishable, dlq_message};
 use crate::traits::{OutboxStore, Publisher, RelayHooks, Serializer, WakeSource};
-use crate::types::{BoxError, OutboxRecord, PublishError, PublishErrorKind, PublishResult};
+use crate::types::{
+    BoxError, OutboxRecord, PublishError, PublishErrorKind, PublishResult, PublishableMessage,
+};
 
 /// A [`WakeSource`] with its type erased, ready to be spawned.
 type WakeStarter = Box<dyn FnOnce(Arc<Notify>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
@@ -21,6 +23,9 @@ struct NoHooks;
 impl RelayHooks for NoHooks {}
 
 /// Drains the outbox: claims rows, publishes them and records the outcome.
+///
+/// It logs every failed publish as a warning and every record it marks `dead` as an error, through
+/// `tracing` and without the payload; [`hooks`](Self::hooks) are for more than that.
 pub struct Relay<S, P, Z = JsonSerializer> {
     store: S,
     publisher: P,
@@ -53,9 +58,9 @@ impl<S: OutboxStore, P: Publisher> Relay<S, P> {
 }
 
 impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
-    /// Rows claimed per tick.
+    /// Rows claimed per tick, 100 by default; 0 counts as 1.
     pub fn batch_size(mut self, n: u32) -> Self {
-        self.batch_size = n;
+        self.batch_size = n.max(1);
         self
     }
 
@@ -78,6 +83,7 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
         self
     }
 
+    /// Observers of what the relay does. A hook must not panic: that would end the relay.
     pub fn hooks(mut self, hooks: impl RelayHooks + 'static) -> Self {
         self.hooks = Box::new(hooks);
         self
@@ -105,7 +111,8 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
         self
     }
 
-    /// Runs until the returned future is dropped.
+    /// Runs until the returned future is dropped, or until one of the errors of
+    /// [`run_until`](Self::run_until) ends it.
     ///
     /// Dropping it can interrupt a batch half way; the rows of that batch are then reclaimed
     /// after the claim timeout and sent again. Use [`run_until`](Self::run_until) to stop cleanly.
@@ -114,13 +121,26 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
     }
 
     /// Runs until `shutdown` completes: the running tick finishes, the wake source stops and
-    /// the publisher disconnects. A failing tick is reported to the hooks and does not end the loop.
-    /// A shutdown is noticed only after `connect()` has finished.
+    /// the publisher disconnects. A failing tick is logged, reported to the hooks and does not end
+    /// the loop. A shutdown is noticed only after `connect()` has finished.
+    ///
+    /// # Errors
+    ///
+    /// Two errors end the relay, so watch its task. Both are logged. Build a new relay to go on.
+    ///
+    /// * The publisher cannot connect at the start.
+    /// * Another producer has taken over the transactional id. The error is then a [`PublishError`]
+    ///   of the kind [`Fenced`](PublishErrorKind::Fenced), and the rows of the last batch are free
+    ///   for the other relay.
+    ///
+    /// An error of the disconnect at the end is returned as well.
     pub async fn run_until(
         self,
         shutdown: impl Future<Output = ()> + Send,
     ) -> Result<(), BoxError> {
-        self.publisher.connect().await?;
+        self.publisher.connect().await.inspect_err(
+            |e| tracing::error!(error = %e, "the relay could not connect its publisher and stops"),
+        )?;
         // The set aborts the wake task when it is dropped, so dropping this future stops it too.
         let mut wake_task = JoinSet::new();
         let starter = self.wake_source.lock().unwrap().take();
@@ -132,11 +152,18 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
             });
         }
 
+        let mut fence = None;
         let mut shutdown = pin!(shutdown);
         // `tick` is never cancelled; only the idle wait below is.
         while (&mut shutdown).now_or_never().is_none() {
             let idle = match self.tick().await {
                 Ok(claimed) => claimed == 0,
+                Err(e) if as_fence(&e).is_some() => {
+                    tracing::error!(error = %e, "another producer took over the transactional id, and this relay stops; give every instance a transactional_id of its own, or turn on auto_recover_from_fence if there is only one");
+                    self.hooks.on_error(&e);
+                    fence = Some(e);
+                    break;
+                }
                 Err(e) => {
                     tracing::error!(error = %e, "relay tick failed");
                     self.hooks.on_error(&e);
@@ -153,13 +180,27 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
         }
 
         wake_task.shutdown().await;
-        self.publisher.disconnect().await
+        let disconnected = self.publisher.disconnect().await;
+        let Some(fence) = fence else {
+            return disconnected;
+        };
+        if let Err(e) = disconnected {
+            tracing::warn!(error = %e, "disconnecting the fenced publisher failed");
+        }
+        Err(fence)
     }
 
     /// Runs one claim, publish and acknowledge cycle; returns the rows claimed.
     ///
+    /// The publisher must be connected: unlike [`run`](Self::run), `tick` does not do it, so call
+    /// [`Publisher::connect`] before you hand the publisher to the relay.
+    ///
     /// If `publish` fails for the whole batch the error is returned and nothing
     /// is acknowledged: the rows stay `processing` until the claim timeout.
+    ///
+    /// A fence is different, for the batch as for single records: it says nothing about them, so
+    /// they go back without a counted attempt. The rest is acknowledged as always, and the fence is
+    /// then returned as a [`PublishError`]. Stop calling `tick` then, as `run` does.
     pub async fn tick(&self) -> Result<usize, BoxError> {
         let batch = self.store.claim_batch(self.batch_size).await?;
         if batch.is_empty() {
@@ -179,8 +220,27 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
         let results = if messages.is_empty() {
             Vec::new()
         } else {
-            self.publisher.publish(&messages).await?
+            match self.publisher.publish(&messages).await {
+                Ok(results) => results,
+                Err(e) => {
+                    let fence = as_fence(&e).cloned().ok_or(e)?;
+                    let fenced = |m: &PublishableMessage| PublishResult {
+                        record_id: m.record_id,
+                        outcome: Err(fence.clone()),
+                    };
+                    messages.iter().map(fenced).collect()
+                }
+            }
         };
+        let answered: HashSet<i64> = results.iter().map(|r| r.record_id).collect();
+        for m in messages.iter().filter(|m| !answered.contains(&m.record_id)) {
+            tracing::warn!(
+                record_id = m.record_id,
+                message_id = %m.message_id,
+                topic = %m.topic,
+                "the publisher returned no result for an event; its row stays claimed until the claim timeout"
+            );
+        }
         let by_id: HashMap<i64, &OutboxRecord> = batch.iter().map(|r| (r.id, r)).collect();
 
         // Successes first: a published row left `processing` would be re-sent.
@@ -198,6 +258,7 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
         // Retries and requeues are acknowledged before any dead-lettering, so a slow
         // DLQ publish cannot outlive the claims of rows that are still waiting.
         let mut terminal = Vec::new();
+        let mut fence = None;
         let failures = unserializable
             .into_iter()
             .chain(
@@ -209,12 +270,37 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
                     }),
             );
         for (record, e) in failures {
+            if e.kind == PublishErrorKind::Fenced {
+                fence = Some(e.clone());
+            }
             if let Some(dead) = self.handle_failure(record, e).await? {
                 terminal.push(dead);
             }
         }
-        self.dead_letter(terminal).await?;
-        Ok(batch.len())
+        let fence = self.dead_letter(terminal).await?.or(fence);
+        fence.map_or(Ok(batch.len()), |e| Err(e.into()))
+    }
+
+    /// Logs a failed publish and tells the hooks. `attempts` is the count its row gets.
+    fn report_failure(
+        &self,
+        record: &OutboxRecord,
+        attempts: i32,
+        error: &PublishError,
+        will_retry: bool,
+    ) {
+        tracing::warn!(
+            record_id = record.id,
+            message_id = %record.message_id,
+            topic = %record.topic,
+            attempts,
+            kind = ?error.kind,
+            class = %error.class,
+            error = %error,
+            will_retry,
+            "publishing an event failed"
+        );
+        self.hooks.on_failed(record, error, will_retry);
     }
 
     /// Acknowledges a retryable failure; hands back a record that must not be retried.
@@ -223,30 +309,36 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
         record: &'a OutboxRecord,
         error: PublishError,
     ) -> Result<Option<(&'a OutboxRecord, PublishError)>, BoxError> {
-        if error.kind == PublishErrorKind::Backpressure {
-            // The producer is full, not the record's fault: no attempt is counted.
-            self.hooks.on_failed(record, &error, true);
+        if matches!(
+            error.kind,
+            PublishErrorKind::Backpressure | PublishErrorKind::Fenced
+        ) {
+            // The producer is full or fenced, not the record's fault: no attempt is counted.
+            self.report_failure(record, record.attempts, &error, true);
             let at = after(self.retry.backpressure_delay);
             self.store.requeue(record.id, at).await?;
             return Ok(None);
         }
-        let Some(delay) = retry_delay(&self.retry, record.attempts + 1, error.kind) else {
+        let attempts = record.attempts + 1;
+        let Some(delay) = retry_delay(&self.retry, attempts, error.kind) else {
             return Ok(Some((record, error)));
         };
-        self.hooks.on_failed(record, &error, true);
+        self.report_failure(record, attempts, &error, true);
         self.store.mark_failed(record.id, after(delay)).await?;
         Ok(None)
     }
 
     /// Copies the records to the DLQ (when configured) in one publish and marks each
     /// dead once its copy is accepted; a record whose copy is not accepted stays retryable.
+    /// Returns the fence if the copies ran into one.
     async fn dead_letter(
         &self,
         records: Vec<(&OutboxRecord, PublishError)>,
-    ) -> Result<(), BoxError> {
+    ) -> Result<Option<PublishError>, BoxError> {
         if records.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
+        let mut fence = None;
         let mut accepted: HashMap<i64, bool> = HashMap::new();
         if let Some(topic) = &self.dlq_topic {
             let mut copies = Vec::with_capacity(records.len());
@@ -264,9 +356,12 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
                             tracing::error!(record_id = r.record_id, dlq_topic = %topic, error = %e, "DLQ publish failed; keeping record retryable");
                         }
                         accepted.insert(r.record_id, r.outcome.is_ok());
+                        let refused = r.outcome.err();
+                        fence = fence.or(refused.filter(|e| e.kind == PublishErrorKind::Fenced));
                     }
                 }
                 Err(e) => {
+                    fence = as_fence(&e).cloned();
                     tracing::error!(dlq_topic = %topic, error = %e, "DLQ publish failed; keeping records retryable");
                 }
             }
@@ -277,19 +372,39 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
             }
         }
         for (record, error) in records {
-            if self.dlq_topic.is_some() && !accepted.get(&record.id).copied().unwrap_or(false) {
-                self.hooks.on_failed(record, &error, true);
+            let attempts = record.attempts + 1;
+            let copied = accepted.get(&record.id).copied().unwrap_or(false);
+            if self.dlq_topic.is_some() && !copied {
+                self.report_failure(record, attempts, &error, true);
                 self.store
                     .mark_failed(record.id, after(self.retry.max))
                     .await?;
             } else {
-                self.hooks.on_failed(record, &error, false);
+                self.report_failure(record, attempts, &error, false);
                 self.store.mark_dead(record.id).await?;
+                tracing::error!(
+                    record_id = record.id,
+                    message_id = %record.message_id,
+                    topic = %record.topic,
+                    attempts,
+                    kind = ?error.kind,
+                    class = %error.class,
+                    error = %error,
+                    dead_letter_copy = copied,
+                    "event marked dead"
+                );
                 self.hooks.on_dead(record, &error);
             }
         }
-        Ok(())
+        Ok(fence)
     }
+}
+
+/// The fence in an error of `publish` or `tick`: another producer has the transactional id now.
+fn as_fence(error: &BoxError) -> Option<&PublishError> {
+    error
+        .downcast_ref::<PublishError>()
+        .filter(|e| e.kind == PublishErrorKind::Fenced)
 }
 
 fn error(kind: PublishErrorKind, class: &str, source: BoxError) -> PublishError {

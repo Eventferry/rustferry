@@ -54,7 +54,8 @@ pub fn compute_backoff(config: &RetryConfig, attempt: i32) -> Duration {
 }
 
 /// Delay until the next attempt, or `None` when the record must not be retried.
-/// `Backpressure` is handled by the relay and is treated like `Retriable` here.
+/// The relay does not ask for `Backpressure` and `Fenced`: it requeues those records without a
+/// counted attempt. Here the first is treated like `Retriable`, and the second is not retried.
 pub fn retry_delay(
     config: &RetryConfig,
     attempts: i32,

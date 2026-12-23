@@ -177,7 +177,7 @@ impl Deref for ScriptedPublisher {
 }
 
 pub struct PublisherState {
-    script: Mutex<std::collections::VecDeque<Result<Vec<PublishResult>, String>>>,
+    script: Mutex<std::collections::VecDeque<Result<Vec<PublishResult>, BoxError>>>,
     pub sent: Mutex<Vec<Vec<PublishableMessage>>>,
     pub connects: AtomicUsize,
     pub disconnects: AtomicUsize,
@@ -188,7 +188,7 @@ pub struct PublisherState {
 }
 
 impl ScriptedPublisher {
-    pub fn new(script: Vec<Result<Vec<PublishResult>, String>>) -> Self {
+    pub fn new(script: Vec<Result<Vec<PublishResult>, BoxError>>) -> Self {
         Self::build(script, |_| {})
     }
 
@@ -200,12 +200,17 @@ impl ScriptedPublisher {
         Self::build(vec![], |s| s.fail_disconnect = true)
     }
 
+    pub fn fenced_and_failing_disconnect() -> Self {
+        let fence = err(0, PublishErrorKind::Fenced).outcome.unwrap_err();
+        Self::build(vec![Err(fence.into())], |s| s.fail_disconnect = true)
+    }
+
     pub fn with_delay(delay: StdDuration) -> Self {
         Self::build(vec![], |s| s.delay = delay)
     }
 
     fn build(
-        script: Vec<Result<Vec<PublishResult>, String>>,
+        script: Vec<Result<Vec<PublishResult>, BoxError>>,
         configure: impl FnOnce(&mut PublisherState),
     ) -> Self {
         let mut state = PublisherState {
@@ -238,7 +243,7 @@ impl eventferry::Publisher for ScriptedPublisher {
         self.sent.lock().unwrap().push(messages.to_vec());
         tokio::time::sleep(self.delay).await;
         match self.script.lock().unwrap().pop_front() {
-            Some(reply) => reply.map_err(Into::into),
+            Some(reply) => reply,
             None => Ok(messages.iter().map(|m| ok(m.record_id)).collect()),
         }
     }
@@ -250,4 +255,35 @@ impl eventferry::Publisher for ScriptedPublisher {
         }
         Ok(())
     }
+}
+
+/// What `scenario` logs, from `debug` up. It runs twice: `tracing` caches for the whole process
+/// whether a log statement is enabled, and another test may reach one first with no subscriber. The
+/// first run registers every statement, so that the subscriber of the second one is asked about it.
+pub async fn logs_of(scenario: impl AsyncFn()) -> String {
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    scenario().await;
+    let logs = Buffer::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    scenario().await;
+    drop(guard);
+    let logs = logs.0.lock().unwrap().clone();
+    String::from_utf8(logs).unwrap()
 }

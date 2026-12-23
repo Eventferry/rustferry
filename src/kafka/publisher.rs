@@ -73,7 +73,8 @@ impl Drop for Slot {
 ///
 /// `publish` holds a lock for the whole batch, so batches never interleave. With a transactional id
 /// each batch is one transaction. A producer that librdkafka declares broken, or whose transaction
-/// did not end cleanly, is replaced by the next `publish`.
+/// did not end cleanly, is replaced by the next `publish`; a broken one also before the next record
+/// that is sent alone.
 pub struct KafkaPublisher {
     config: KafkaConfig,
     transactional: bool,
@@ -207,7 +208,7 @@ impl KafkaPublisher {
         messages: &[PublishableMessage],
     ) -> (Vec<PublishResult>, bool) {
         let Some(producer) = &slot.producer else {
-            // Only a fence recovery that could not connect leaves no producer here.
+            // Only a replacement that could not connect leaves no producer here.
             let error = PublishError {
                 kind: PublishErrorKind::Retriable,
                 class: "NotConnected".into(),
@@ -283,6 +284,14 @@ impl Publisher for KafkaPublisher {
             let slot = &tokio::sync::Mutex::new(&mut *slot);
             let send_one = |i| async move {
                 let mut slot = slot.lock().await;
+                // What broke the producer says nothing about this record. Only a fence stays, because
+                // the id is not taken back here, not even with `auto_recover_from_fence`.
+                let broken_by = slot.fatal_error();
+                if broken_by.is_some_and(|code| code != RDKafkaErrorCode::Fenced)
+                    && let Err(error) = self.replace(&mut slot).await
+                {
+                    tracing::warn!(%error, "no new kafka producer to send a record alone");
+                }
                 let message = slice::from_ref(&messages[i]);
                 let (mut result, its_fault) = self.send(&mut slot, message).await;
                 (result.remove(0), its_fault) // `send` answers once per message
@@ -416,8 +425,8 @@ async fn send(producer: &Client, messages: &[PublishableMessage]) -> Vec<Publish
     results
 }
 
-/// How long after the start of a `publish` the second round of [`isolate`] may still begin a send,
-/// its first one aside.
+/// How long after the start of a `publish` the second round of [`isolate`] may still take up a
+/// record, its first one aside.
 const ISOLATION_BUDGET: Duration = Duration::from_secs(10);
 
 /// One bad record must not sink its batch mates: when two or more came back `Poison`, each is sent
@@ -428,7 +437,7 @@ const ISOLATION_BUDGET: Duration = Duration::from_secs(10);
 /// sent again share that error (see [`shared_error`]) instead of each waiting out a delivery timeout.
 /// Any other failure concerns its record only.
 ///
-/// After the first one, no send starts once [`ISOLATION_BUDGET`] has passed since `started`; the
+/// After the first one, no record is taken up once [`ISOLATION_BUDGET`] has passed since `started`; the
 /// records left get a `Backpressure` error, which the relay requeues without counting an attempt.
 ///
 /// `send_one` also says whether the message is known to be at fault, as [`KafkaPublisher::send`].

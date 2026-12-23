@@ -5,13 +5,17 @@ mod kf;
 #[path = "common/postgres.rs"]
 mod pg;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eventferry::kafka::{KafkaConfig, KafkaPublisher};
 use eventferry::postgres::{PostgresStore, create_migration_sql};
-use eventferry::{OutboxMessage, PublishError, PublishErrorKind, Publisher, Relay, RetryConfig};
-use kf::{TestKafka, publishable as message};
+use eventferry::{
+    OutboxMessage, OutboxRecord, PublishError, PublishErrorKind, Publisher, Relay, RelayHooks,
+    RetryConfig,
+};
+use kf::{AclOperation, TestKafka, publishable as message};
 use rdkafka::mocking::MockCluster;
 use rdkafka::types::RDKafkaRespErr;
 use serde_json::json;
@@ -142,7 +146,6 @@ async fn empty_key_is_a_key_that_hashes_to_one_partition() {
 
 #[tokio::test]
 async fn publish_span_carries_the_messaging_fields() {
-    use std::sync::{Arc, Mutex};
     use tracing::field::{Field, Visit};
     use tracing_subscriber::layer::{Context, SubscriberExt};
     use tracing_subscriber::{Layer, Registry};
@@ -514,4 +517,79 @@ async fn a_bad_topic_harms_no_other_record_of_its_transaction() {
         assert_eq!(tally(&db).await, expected, "{bad:?}");
         ended.expect("every record comes to an end").unwrap();
     }
+}
+
+/// Collects the error classes of the records that end up dead.
+#[derive(Clone, Default)]
+struct DeadClasses(Arc<Mutex<BTreeSet<String>>>);
+
+impl RelayHooks for DeadClasses {
+    fn on_dead(&self, _: &OutboxRecord, error: &PublishError) {
+        self.0.lock().unwrap().insert(error.class.clone());
+    }
+}
+
+/// Relays one record for each item in one transaction, `true` for a topic on which `operation` is
+/// denied. The others must go out, and only the forbidden ones may be dead.
+async fn relay_with_a_forbidden_topic(operation: AclOperation, forbidden: &[bool]) {
+    let kafka = TestKafka::start_with_acls().await;
+    let db = pg::TestDb::start().await;
+    let allowed = TestKafka::unique_topic("orders");
+    let denied = TestKafka::unique_topic("payments");
+    for topic in [&allowed, &denied] {
+        kafka.create_topic(topic, 1, &[]).await;
+    }
+    let mut config = KafkaConfig::new([kafka.brokers.clone()]);
+    config.transactional_id = Some(TestKafka::unique_topic("order-service-acl"));
+    let publisher = KafkaPublisher::new(config);
+    publisher.connect().await.unwrap();
+
+    // The producer knows the topic from before it was forbidden. Otherwise it would not even ask for
+    // a topic that is hidden from it, and the broker would have no partition to refuse.
+    let before = [message(0, &denied, "k", b"v", &[])];
+    let results = publisher.publish(&before).await.unwrap();
+    assert!(results[0].outcome.is_ok(), "{results:?}");
+    kafka.deny(&denied, operation).await;
+
+    let topics = forbidden
+        .iter()
+        .map(|f| if *f { &*denied } else { &*allowed });
+    let store = outbox(&db, topics).await;
+    let dead = DeadClasses::default();
+    let relay = Relay::new(store, publisher).hooks(dead.clone());
+    let run = relay.run_until(drained(&db));
+    let ended = tokio::time::timeout(Duration::from_secs(60), run).await;
+
+    let bad = forbidden.iter().filter(|f| **f).count() as i64;
+    let healthy = forbidden.len() as i64 - bad;
+    let classes = dead.0.lock().unwrap().clone();
+    assert_eq!(
+        (tally(&db).await, classes),
+        (
+            vec![(allowed, DONE, 0, healthy), (denied, DEAD, 1, bad)],
+            BTreeSet::from(["TopicAuthorizationFailed".to_string()])
+        )
+    );
+    ended.expect("every record comes to an end").unwrap();
+}
+
+#[tokio::test]
+async fn a_forbidden_record_harms_no_other_record_of_its_transaction() {
+    let one_in_the_middle: Vec<_> = (0..100).map(|i| i == 50).collect();
+    let write = AclOperation::RD_KAFKA_ACL_OPERATION_WRITE;
+    relay_with_a_forbidden_topic(write, &one_in_the_middle).await;
+}
+
+#[tokio::test]
+async fn a_record_for_a_hidden_topic_harms_no_other_record_of_its_transaction() {
+    let one_in_the_middle: Vec<_> = (0..100).map(|i| i == 50).collect();
+    let all = AclOperation::RD_KAFKA_ACL_OPERATION_ALL;
+    relay_with_a_forbidden_topic(all, &one_in_the_middle).await;
+}
+
+#[tokio::test]
+async fn healthy_records_get_through_a_mostly_forbidden_batch() {
+    let one_in_ten_is_healthy: Vec<_> = (0..100).map(|i| i % 10 != 5).collect();
+    let write = AclOperation::RD_KAFKA_ACL_OPERATION_WRITE;
+    relay_with_a_forbidden_topic(write, &one_in_ten_is_healthy).await;
 }

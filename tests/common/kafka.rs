@@ -1,8 +1,10 @@
-//! One shared `apache/kafka-native` container per test binary.
+//! One shared `apache/kafka-native` container per test binary, and one more that obeys ACLs.
 //!
 //! Same pattern as `postgres.rs`: every test holds an `Arc` to the container, so the
 //! last one to finish drops it and no container outlives `cargo test`.
 
+use std::ffi::CString;
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -13,18 +15,23 @@ use eventferry::{
 };
 use futures_util::FutureExt;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::bindings as ffi;
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer, StreamConsumer};
 use rdkafka::message::{Headers, Message};
+use rdkafka::producer::{FutureProducer, FutureRecord};
 use testcontainers_modules::kafka::apache::{KAFKA_PORT, Kafka};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
 
 type Container = ContainerAsync<Kafka>;
+type Shared = tokio::sync::Mutex<Weak<Container>>;
+pub use ffi::rd_kafka_AclOperation_t as AclOperation;
 
 // Async mutex: it stays locked across the container start, so concurrent tests wait for one container.
-static SHARED: tokio::sync::Mutex<Weak<Container>> = tokio::sync::Mutex::const_new(Weak::new());
+static SHARED: Shared = Shared::const_new(Weak::new());
+static WITH_ACLS: Shared = Shared::const_new(Weak::new());
 static NEXT_TOPIC: AtomicUsize = AtomicUsize::new(0);
 
 /// A message with exactly this content, for tests that publish without a relay.
@@ -78,7 +85,21 @@ pub struct Got {
 
 impl TestKafka {
     pub async fn start() -> Self {
-        let container = shared_container().await;
+        Self::on(&SHARED, &[]).await
+    }
+
+    /// The broker that obeys ACLs. Whatever has none stays open to everyone.
+    pub async fn start_with_acls() -> Self {
+        let authorizer = "org.apache.kafka.metadata.authorizer.StandardAuthorizer";
+        let env = [
+            ("KAFKA_AUTHORIZER_CLASS_NAME", authorizer),
+            ("KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND", "true"),
+        ];
+        Self::on(&WITH_ACLS, &env).await
+    }
+
+    async fn on(slot: &Shared, env: &[(&str, &str)]) -> Self {
+        let container = shared_container(slot, env).await;
         let port = container
             .get_host_port_ipv4(KAFKA_PORT)
             .await
@@ -94,12 +115,16 @@ impl TestKafka {
         format!("{prefix}-{}", NEXT_TOPIC.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Creates a topic through the admin client and fails the test if the broker refuses.
-    pub async fn create_topic(&self, name: &str, partitions: i32, configs: &[(&str, &str)]) {
-        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+    fn admin(&self) -> AdminClient<DefaultClientContext> {
+        ClientConfig::new()
             .set("bootstrap.servers", &self.brokers)
             .create()
-            .expect("admin client");
+            .expect("admin client")
+    }
+
+    /// Creates a topic through the admin client and fails the test if the broker refuses.
+    pub async fn create_topic(&self, name: &str, partitions: i32, configs: &[(&str, &str)]) {
+        let admin = self.admin();
         let mut topic = NewTopic::new(name, partitions, TopicReplication::Fixed(1));
         for (k, v) in configs {
             topic = topic.set(k, v);
@@ -111,6 +136,60 @@ impl TestKafka {
         for result in results {
             result.unwrap_or_else(|(topic, code)| panic!("creating {topic} failed: {code}"));
         }
+    }
+
+    /// Forbids everyone `operation` on `topic`, and returns once the broker obeys. Describe stays
+    /// allowed, unless `operation` includes it. rdkafka has no call for ACLs, librdkafka has.
+    pub async fn deny(&self, topic: &str, operation: AclOperation) {
+        use ffi::rd_kafka_AclPermissionType_t::{
+            RD_KAFKA_ACL_PERMISSION_TYPE_ALLOW as ALLOW, RD_KAFKA_ACL_PERMISSION_TYPE_DENY as DENY,
+        };
+        let admin = self.admin();
+        let name = CString::new(topic).expect("topic name");
+        // SAFETY: the client and the strings outlive every call, and what librdkafka hands out here
+        // is destroyed once, after its last use.
+        unsafe {
+            let mut acls = [
+                (operation, DENY),
+                (AclOperation::RD_KAFKA_ACL_OPERATION_DESCRIBE, ALLOW),
+            ]
+            .map(|(operation, permission)| {
+                ffi::rd_kafka_AclBinding_new(
+                    ffi::rd_kafka_ResourceType_t::RD_KAFKA_RESOURCE_TOPIC,
+                    name.as_ptr(),
+                    ffi::rd_kafka_ResourcePatternType_t::RD_KAFKA_RESOURCE_PATTERN_LITERAL,
+                    c"User:ANONYMOUS".as_ptr(),
+                    c"*".as_ptr(),
+                    operation,
+                    permission,
+                    null_mut(),
+                    0,
+                )
+            });
+            let client = admin.inner().native_ptr();
+            let queue = ffi::rd_kafka_queue_new(client);
+            ffi::rd_kafka_CreateAcls(client, acls.as_mut_ptr(), acls.len(), null(), queue);
+            let event = ffi::rd_kafka_queue_poll(queue, 10_000);
+            let result = ffi::rd_kafka_event_CreateAcls_result(event);
+            assert!(!result.is_null(), "no answer to CreateAcls");
+            let mut count = 0;
+            let answers = ffi::rd_kafka_CreateAcls_result_acls(result, &mut count);
+            assert_eq!(count, acls.len(), "CreateAcls failed");
+            for i in 0..count {
+                let error = ffi::rd_kafka_acl_result_error(*answers.add(i));
+                assert!(error.is_null(), "ACL {i} for {topic} refused");
+            }
+            ffi::rd_kafka_event_destroy(event);
+            ffi::rd_kafka_queue_destroy(queue);
+            ffi::rd_kafka_AclBinding_destroy_array(acls.as_mut_ptr(), acls.len());
+        }
+        // The broker accepts an ACL a moment before it obeys it.
+        let producer: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", &self.brokers)
+            .create()
+            .expect("producer");
+        let probe = || FutureRecord::<(), _>::to(topic).payload("probe");
+        while producer.send(probe(), Duration::ZERO).await.is_ok() {}
     }
 
     /// Reads from the start of `topic` until `want` messages arrived or `deadline` passed,
@@ -174,15 +253,18 @@ impl TestKafka {
     }
 }
 
-async fn shared_container() -> Arc<Container> {
-    let mut slot = SHARED.lock().await;
+async fn shared_container(slot: &Shared, env: &[(&str, &str)]) -> Arc<Container> {
+    let mut slot = slot.lock().await;
     if let Some(container) = slot.upgrade() {
         return container;
     }
     // The transaction log wants three brokers by default; there is one.
-    let kafka = Kafka::default()
+    let mut kafka = Kafka::default()
         .with_env_var("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
         .with_env_var("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1");
+    for (key, value) in env {
+        kafka = kafka.with_env_var(*key, *value);
+    }
     let container = Arc::new(kafka.start().await.expect("start kafka"));
     *slot = Arc::downgrade(&container);
     container

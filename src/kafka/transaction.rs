@@ -38,9 +38,13 @@ pub(super) async fn send_in_transaction(
         (outcome, ended) = transact(producer, messages, limit).await;
     }
     let outcome = outcome.map_err(|(e, culprit)| match producer.client().fatal_error() {
+        // A broker that refused a partition never opened the transaction, so it refuses the abort too.
+        // That is not the cause; had this error come before the abort, `e` would be it.
+        None | Some((RDKafkaErrorCode::InvalidTransactionalState, _)) => {
+            (to_publish_error(&e, None), culprit)
+        }
         // This is the cause, whatever the first failure looked like.
         Some((cause, _)) => (to_publish_error(&KafkaError::Global(cause), None), None),
-        None => (to_publish_error(&e, None), culprit),
     });
     (outcome, ended)
 }
@@ -115,6 +119,10 @@ async fn deliver_all(
 /// message that was, it does not say.
 async fn abort_reason(producer: &Client, error: KafkaError, message: usize) -> Failure<KafkaError> {
     use RDKafkaErrorCode::{PurgeInflight, PurgeQueue, State};
+    // Broken before the abort. This has to be asked now: the abort can break the producer as well.
+    if let Some((cause, _)) = producer.client().fatal_error() {
+        return (KafkaError::Global(cause), None);
+    }
     if !matches!(
         error.rdkafka_error_code(),
         Some(PurgeQueue | PurgeInflight | State)

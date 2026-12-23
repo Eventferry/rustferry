@@ -438,7 +438,7 @@ async fn an_unclean_abort_in_the_second_round_spares_the_other_records() {
 }
 
 #[tokio::test]
-async fn the_second_round_never_reconnects() {
+async fn the_second_round_never_reconnects_after_a_fence() {
     let mock = mock();
     // One request at a time, so that the batch takes the first error and the single send the second.
     let mut config = mock_config(&mock)
@@ -619,6 +619,61 @@ async fn a_refused_partition_fails_the_batch_with_its_cause() {
 
     let results = publisher.publish(&batch(2)).await.unwrap();
     assert_eq!(kinds(&results), [None; 2], "{results:?}");
+}
+
+#[tokio::test]
+async fn the_second_round_shares_a_retriable_error_without_a_new_producer() {
+    let mock = mock();
+    let publisher = connected(mock_config(&mock)).await;
+
+    // The batch and then its first record alone are refused. The transaction was never opened, so its
+    // abort is refused as well, which costs the producer; and the second time no new one comes about.
+    mock.request_errors(
+        RDKafkaApiKey::AddPartitionsToTxn,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED; 2],
+    );
+    mock.request_errors(
+        RDKafkaApiKey::EndTxn,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_TXN_STATE; 2],
+    );
+    mock.request_errors(
+        RDKafkaApiKey::InitProducerId,
+        &[
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR,
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED,
+        ],
+    );
+    let results = publisher.publish(&batch(4)).await.unwrap();
+    assert_eq!(
+        kinds(&results),
+        [
+            Some(Fatal),
+            Some(Retriable),
+            Some(Retriable),
+            Some(Retriable)
+        ],
+        "{results:?}"
+    );
+    let error = results[0].outcome.as_ref().unwrap_err();
+    assert_eq!(error.class, "TopicAuthorizationFailed");
+
+    let results = publisher.publish(&batch(4)).await.unwrap();
+    assert_eq!(kinds(&results), [None; 4], "{results:?}");
+}
+
+#[tokio::test]
+async fn an_invalid_state_from_before_the_abort_is_the_cause() {
+    let mock = mock();
+    let publisher = connected(mock_config(&mock)).await;
+
+    // Fatal at once. The message is not sent any more, only purged, which names no cause.
+    mock.request_errors(
+        RDKafkaApiKey::AddPartitionsToTxn,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_TXN_STATE],
+    );
+    let results = publisher.publish(&batch(1)).await.unwrap();
+    let error = results[0].outcome.as_ref().unwrap_err();
+    assert_eq!(error.class, "InvalidTransactionalState", "{error}");
 }
 
 #[tokio::test]

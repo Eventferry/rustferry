@@ -7,9 +7,7 @@ use crate::backoff::{RetryConfig, retry_delay};
 use crate::json::JsonSerializer;
 use crate::message::{build_publishable, dlq_message};
 use crate::traits::{OutboxStore, Publisher, RelayHooks, Serializer};
-use crate::types::{
-    BoxError, OutboxRecord, PublishError, PublishErrorKind, PublishResult, PublishableMessage,
-};
+use crate::types::{BoxError, OutboxRecord, PublishError, PublishErrorKind, PublishResult};
 
 struct NoHooks;
 impl RelayHooks for NoHooks {}
@@ -59,7 +57,9 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
         self
     }
 
-    /// Topic that receives a copy of every record given up on.
+    /// Topic that receives a copy of every record given up on. A record is marked dead
+    /// only once the DLQ accepted its copy, otherwise it is retried every `retry.max`;
+    /// if the serializer cannot encode a record, its copy carries the plain JSON payload.
     pub fn dlq_topic(mut self, topic: impl Into<String>) -> Self {
         self.dlq_topic = Some(topic.into());
         self
@@ -122,70 +122,100 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
             published.iter().for_each(|r| self.hooks.on_published(r));
         }
 
-        for (record, e) in unserializable {
-            self.handle_failure(record, e).await?;
-        }
-        for PublishResult { record_id, outcome } in results {
-            if let (Err(e), Some(record)) = (outcome, by_id.get(&record_id)) {
-                self.handle_failure(record, e).await?;
+        // Retries and requeues are acknowledged before any dead-lettering, so a slow
+        // DLQ publish cannot outlive the claims of rows that are still waiting.
+        let mut terminal = Vec::new();
+        let failures = unserializable
+            .into_iter()
+            .chain(
+                results
+                    .into_iter()
+                    .filter_map(|PublishResult { record_id, outcome }| {
+                        let record = by_id.get(&record_id).copied()?;
+                        outcome.err().map(|e| (record, e))
+                    }),
+            );
+        for (record, e) in failures {
+            if let Some(dead) = self.handle_failure(record, e).await? {
+                terminal.push(dead);
             }
         }
+        self.dead_letter(terminal).await?;
         Ok(batch.len())
     }
 
-    async fn handle_failure(
+    /// Acknowledges a retryable failure; hands back a record that must not be retried.
+    async fn handle_failure<'a>(
         &self,
-        record: &OutboxRecord,
+        record: &'a OutboxRecord,
         error: PublishError,
-    ) -> Result<(), BoxError> {
+    ) -> Result<Option<(&'a OutboxRecord, PublishError)>, BoxError> {
         if error.kind == PublishErrorKind::Backpressure {
             // The producer is full, not the record's fault: no attempt is counted.
             self.hooks.on_failed(record, &error, true);
-            return self
-                .store
-                .requeue(record.id, after(self.retry.backpressure_delay))
-                .await;
+            let at = after(self.retry.backpressure_delay);
+            self.store.requeue(record.id, at).await?;
+            return Ok(None);
         }
-        match retry_delay(&self.retry, record.attempts + 1, error.kind) {
-            Some(delay) => {
-                self.hooks.on_failed(record, &error, true);
-                self.store.mark_failed(record.id, after(delay)).await
-            }
-            None => self.give_up(record, error).await,
-        }
+        let Some(delay) = retry_delay(&self.retry, record.attempts + 1, error.kind) else {
+            return Ok(Some((record, error)));
+        };
+        self.hooks.on_failed(record, &error, true);
+        self.store.mark_failed(record.id, after(delay)).await?;
+        Ok(None)
     }
 
-    /// Copies the record to the DLQ (when configured) and marks it dead. If the
-    /// copy cannot be published the record stays retryable instead.
-    async fn give_up(&self, record: &OutboxRecord, error: PublishError) -> Result<(), BoxError> {
+    /// Copies the records to the DLQ (when configured) in one publish and marks each
+    /// dead once its copy is accepted; a record whose copy is not accepted stays retryable.
+    async fn dead_letter(
+        &self,
+        records: Vec<(&OutboxRecord, PublishError)>,
+    ) -> Result<(), BoxError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut accepted: HashMap<i64, bool> = HashMap::new();
         if let Some(topic) = &self.dlq_topic {
-            let base = match build_publishable(record, &self.serializer).await {
-                Ok(message) => message,
-                Err(_) => build_publishable(record, &JsonSerializer).await?,
-            };
-            let copy = dlq_message(record, base, topic, &error, Utc::now());
-            if !self.published_to_dlq(copy).await {
-                self.hooks.on_failed(record, &error, true);
-                return self
-                    .store
-                    .mark_failed(record.id, after(self.retry.max))
-                    .await;
+            let mut copies = Vec::with_capacity(records.len());
+            for (record, error) in &records {
+                let base = match build_publishable(record, &self.serializer).await {
+                    Ok(message) => message,
+                    Err(_) => build_publishable(record, &JsonSerializer).await?,
+                };
+                copies.push(dlq_message(record, base, topic, error, Utc::now()));
+            }
+            match self.publisher.publish(&copies).await {
+                Ok(results) => {
+                    for r in results {
+                        if let Err(e) = &r.outcome {
+                            tracing::error!(record_id = r.record_id, dlq_topic = %topic, error = %e, "DLQ publish failed; keeping record retryable");
+                        }
+                        accepted.insert(r.record_id, r.outcome.is_ok());
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(dlq_topic = %topic, error = %e, "DLQ publish failed; keeping records retryable");
+                }
+            }
+            for (record, _) in &records {
+                if !accepted.contains_key(&record.id) {
+                    tracing::error!(record_id = record.id, dlq_topic = %topic, "DLQ publish returned no result; keeping record retryable");
+                }
             }
         }
-        self.hooks.on_failed(record, &error, false);
-        self.store.mark_dead(record.id).await?;
-        self.hooks.on_dead(record, &error);
-        Ok(())
-    }
-
-    async fn published_to_dlq(&self, copy: PublishableMessage) -> bool {
-        let id = copy.record_id;
-        match self.publisher.publish(&[copy]).await {
-            Ok(results) => results
-                .iter()
-                .any(|r| r.record_id == id && r.outcome.is_ok()),
-            Err(_) => false,
+        for (record, error) in records {
+            if self.dlq_topic.is_some() && !accepted.get(&record.id).copied().unwrap_or(false) {
+                self.hooks.on_failed(record, &error, true);
+                self.store
+                    .mark_failed(record.id, after(self.retry.max))
+                    .await?;
+            } else {
+                self.hooks.on_failed(record, &error, false);
+                self.store.mark_dead(record.id).await?;
+                self.hooks.on_dead(record, &error);
+            }
         }
+        Ok(())
     }
 }
 

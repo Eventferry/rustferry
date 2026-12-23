@@ -187,3 +187,24 @@ fn relay_and_its_tick_future_are_send() {
     assert_send_sync(&r);
     assert_send(&r.tick());
 }
+
+#[tokio::test]
+async fn dead_letter_copies_go_out_in_one_call() {
+    let (store, publisher) = fakes(
+        vec![record(1, 0), record(2, 0)],
+        vec![
+            Ok(vec![err(1, Fatal), err(2, Fatal)]),
+            Ok(vec![ok(1), err(2, Retriable)]),
+        ],
+    );
+    let r = relay(&store, &publisher).dlq_topic("orders.dlq");
+    r.tick().await.unwrap();
+    let sent = publisher.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].len(), 2);
+    assert_eq!(*store.dead.lock().unwrap(), [1]);
+    let failed = store.failed.lock().unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].0, 2);
+    assert_due_in(failed[0].1, 30_000);
+}

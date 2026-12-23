@@ -3,7 +3,7 @@
 All notable changes to this crate are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-24
 
 First release. A Rust relay for the eventferry outbox, interchangeable with the `@eventferry/*` npm packages.
 

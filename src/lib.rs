@@ -6,6 +6,8 @@ use std::time::Duration;
 
 pub mod backoff;
 pub mod json;
+#[cfg(feature = "kafka")]
+pub mod kafka;
 pub mod message;
 #[cfg(feature = "postgres")]
 pub mod postgres;

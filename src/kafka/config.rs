@@ -1,0 +1,187 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+/// Sets of librdkafka keys that name the same property: setting one drops our default for the others.
+const ALIASES: &[&[&str]] = &[
+    &["bootstrap.servers", "metadata.broker.list"],
+    &["acks", "request.required.acks"],
+    &["message.timeout.ms", "delivery.timeout.ms"],
+];
+
+/// Kafka producer settings. The defaults match the TypeScript publisher.
+///
+/// The delivery timeout (`message.timeout.ms`) is 20 seconds because one relay tick can publish
+/// twice, the batch and then the dead-letter copies, and both must end before the 60 second claim
+/// timeout ([`crate::DEFAULT_CLAIM_TIMEOUT`]) lets another relay take the rows.
+#[derive(Clone)]
+pub struct KafkaConfig {
+    pub brokers: Vec<String>,
+    /// Defaults to `"eventferry"`.
+    pub client_id: String,
+    /// Enables the transactional producer when set.
+    pub transactional_id: Option<String>,
+    /// Defaults to `false`.
+    pub auto_recover_from_fence: bool,
+    /// Defaults to 10 seconds.
+    pub connect_timeout: Duration,
+    properties: BTreeMap<String, String>,
+}
+
+impl KafkaConfig {
+    pub fn new(brokers: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            brokers: brokers.into_iter().map(Into::into).collect(),
+            client_id: "eventferry".into(),
+            transactional_id: None,
+            auto_recover_from_fence: false,
+            connect_timeout: Duration::from_secs(10),
+            properties: BTreeMap::new(),
+        }
+    }
+
+    /// Sets a raw librdkafka property. It wins over our defaults, also through an alias.
+    #[must_use]
+    pub fn set(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.properties.insert(key.into(), value.into());
+        self
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the publisher (Task 9) is the first caller")
+    )]
+    pub(crate) fn properties(&self) -> BTreeMap<String, String> {
+        let mut p: BTreeMap<String, String> = [
+            ("bootstrap.servers", self.brokers.join(",")),
+            ("client.id", self.client_id.clone()),
+            ("partitioner", "murmur2_random".into()),
+            ("enable.idempotence", "true".into()),
+            ("acks", "all".into()),
+            ("message.timeout.ms", "20000".into()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        if let Some(id) = &self.transactional_id {
+            p.insert("transactional.id".into(), id.clone());
+            p.insert("transaction.timeout.ms".into(), "60000".into());
+        }
+        for (key, value) in &self.properties {
+            for alias in ALIASES.iter().filter(|set| set.contains(&key.as_str())) {
+                for sibling in *alias {
+                    p.remove(*sibling);
+                }
+            }
+            p.insert(key.clone(), value.clone());
+        }
+        p
+    }
+}
+
+// Raw properties can hold secrets (`sasl.password`, `ssl.key.pem`), so only their keys are shown.
+impl fmt::Debug for KafkaConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KafkaConfig")
+            .field("brokers", &self.brokers)
+            .field("client_id", &self.client_id)
+            .field("transactional_id", &self.transactional_id)
+            .field("auto_recover_from_fence", &self.auto_recover_from_fence)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("properties", &self.properties.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PublishErrorKind::{Fenced, Retriable};
+    use crate::kafka::classify::to_publish_error;
+    use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+    use std::time::Duration;
+
+    #[test]
+    fn defaults_match_the_ts_publisher() {
+        let p = KafkaConfig::new(["a:9092", "b:9092"]).properties();
+        for (k, v) in [
+            ("bootstrap.servers", "a:9092,b:9092"),
+            ("client.id", "eventferry"),
+            ("partitioner", "murmur2_random"),
+            ("enable.idempotence", "true"),
+            ("acks", "all"),
+            ("message.timeout.ms", "20000"),
+        ] {
+            assert_eq!(p[k], v, "{k}");
+        }
+        assert!(!p.contains_key("transactional.id"));
+    }
+
+    #[test]
+    fn transactional_id_adds_the_transaction_settings() {
+        let mut c = KafkaConfig::new(["a:9092"]);
+        c.transactional_id = Some("orders-0".into());
+        let p = c.properties();
+        assert_eq!(
+            (
+                p["transactional.id"].as_str(),
+                p["transaction.timeout.ms"].as_str()
+            ),
+            ("orders-0", "60000")
+        );
+    }
+
+    #[test]
+    fn raw_keys_win_even_through_aliases() {
+        let p = KafkaConfig::new(["a:9092"])
+            .set("delivery.timeout.ms", "5000")
+            .set("request.required.acks", "1")
+            .set("metadata.broker.list", "z:9092")
+            .properties();
+        assert_eq!(p["delivery.timeout.ms"], "5000");
+        assert_eq!(p["metadata.broker.list"], "z:9092");
+        for dropped in ["message.timeout.ms", "acks", "bootstrap.servers"] {
+            assert!(!p.contains_key(dropped), "{dropped}");
+        }
+    }
+
+    #[test]
+    fn a_raw_transactional_id_is_passed_through() {
+        let p = KafkaConfig::new(["a:9092"])
+            .set("transactional.id", "raw-0")
+            .properties();
+        assert_eq!(p["transactional.id"], "raw-0");
+    }
+
+    #[test]
+    fn debug_never_prints_raw_values() {
+        let c = KafkaConfig::new(["a:9092"]).set("sasl.password", "hunter2");
+        let shown = format!("{c:?}");
+        assert!(shown.contains("sasl.password"));
+        assert!(!shown.contains("hunter2"));
+    }
+
+    #[test]
+    fn delivery_gives_up_before_another_relay_reclaims() {
+        let ms: u64 = KafkaConfig::new(["a:9092"]).properties()["message.timeout.ms"]
+            .parse()
+            .unwrap();
+        // one tick publishes the batch, then the DLQ copies
+        assert!(Duration::from_millis(ms) * 2 < crate::DEFAULT_CLAIM_TIMEOUT);
+    }
+
+    #[test]
+    fn a_fatal_producer_is_judged_by_its_cause() {
+        let e = KafkaError::MessageProduction(RDKafkaErrorCode::Fatal);
+        assert_eq!(
+            to_publish_error(&e, Some(RDKafkaErrorCode::OutOfOrderSequenceNumber)).kind,
+            Fenced
+        );
+        assert_eq!(to_publish_error(&e, None).kind, Retriable); // the record is not at fault
+        let too_large = KafkaError::MessageProduction(RDKafkaErrorCode::MessageSizeTooLarge);
+        assert_eq!(
+            to_publish_error(&too_large, None).class,
+            "MessageSizeTooLarge"
+        );
+    }
+}

@@ -46,6 +46,7 @@ Tested against Postgres 16, Apache Kafka 3.8 and Redpanda.
 eventferry = { version = "0.1", features = ["postgres", "kafka"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+serde_json = "1"
 ```
 
 eventferry takes a `sqlx::Transaction`, so your `sqlx` must be the same 0.9 release line. It enables no TLS feature of its own. Pick one for your database connection: `tls-rustls` or `tls-native-tls`.
@@ -136,6 +137,8 @@ KAFKA_BROKERS=localhost:9092 \
 cargo run --example orders --features postgres,kafka
 ```
 
+The topics `orders` and `orders.dlq` must exist, unless your broker creates topics by itself. A missing topic is a retriable error: the record is tried again with backoff, and once the attempts are used up it is dead-lettered like any other.
+
 In a real service the `enqueue` call sits inside your own business transaction, and the relay runs in a separate task or process. `run_until` stops cleanly: the running batch finishes, then the publisher disconnects. Dropping the future of `run` instead can cut a batch short, and its rows are sent again after the claim timeout.
 
 `create_migration_sql` is safe to run repeatedly. Table and channel names must match `^[a-zA-Z_][a-zA-Z0-9_]*$`; anything else is refused before it reaches SQL.
@@ -186,7 +189,7 @@ The Rust and the TypeScript relays are interchangeable. For the same table they:
 
 You can run a relay of each kind on one table at the same time. A row that failed under one relay can be finished by the other, and it keeps its attempt count and its place in the aggregate.
 
-This is tested, not just intended. The [`interop/`](./interop) tests run the compiled Rust example next to the published npm packages (`@eventferry/core`, `@eventferry/postgres`, `@eventferry/kafka`, at the versions pinned in `interop/package.json`) on one Postgres and one Redpanda. They check the same SQL, the same rows, and the same Kafka messages, with key, value bytes, headers and partition. They also let both relays drain one table at once with no loss, duplicate or reordering, and finish a failed row under the other relay. CI runs them on every change.
+This is tested. The [`interop/`](./interop) tests run the compiled Rust example next to the published npm packages (`@eventferry/core`, `@eventferry/postgres`, `@eventferry/kafka`, at the versions pinned in `interop/package.json`) on one Postgres and one Redpanda. They check the same SQL, the same rows, the same Kafka messages (key, value bytes, headers, partition) and the same dead-letter headers. They let both relays drain one table at once with no loss, duplicate or reordering. They show that a row which failed under one relay is finished by the other, keeping its retry state and its place in the aggregate, with the retry delay capped at 30 seconds, and that a claim older than 60 seconds is taken over. The retry defaults and the other behavior listed above come from the code and its own tests. CI runs the interop tests on every change.
 
 Two things to keep in mind:
 
@@ -199,7 +202,7 @@ Five differences are deliberate:
 
 1. **Integers above 2^53** keep every digit, up to `u64`. The TypeScript relay rounds them, because JavaScript numbers cannot hold them. The same row can therefore reach Kafka differently from the two relays.
 2. **`dlq-error-class`** holds the name of the Rust error, for example `MessageSizeTooLarge`. JavaScript class names do not exist here.
-3. **`dlq-error-stack`** is not sent. Rust errors carry no stack.
+3. **`dlq-error-stack`** is not sent. Rust errors carry no stack. The TypeScript relay sends it only when `includeStackTraces` is on, which is off by default.
 4. **Header order** is not part of the contract. Rust writes headers in alphabetical order.
 5. **JSON deeper than 128 levels, and numbers that do not fit an `f64`** (such as `1e400`), cannot be decoded. That row is logged and marked `dead` without a dead-letter copy. The rest of its batch goes on. The log names the row id and the table, never the payload.
 
@@ -211,7 +214,7 @@ Limits you should know before you go to production:
 
 - **One `transactional_id` per running instance.** A second producer with the same id fences the first. The fenced one stays fenced until it is restarted, and nothing it publishes succeeds. The relay treats a fence as final, so for each row it claims it tries the dead-letter copy. That cannot be sent either, so with a dead-letter topic the rows go back to `failed` and are tried again every `RetryConfig::max` (30 seconds by default). Without a dead-letter topic they are marked `dead`.
 - **`auto_recover_from_fence` is off by default.** Turned on, a fenced publisher connects again, takes its id back and sends the batch once more. That fences the other producer. Two instances that share an id would then keep throwing each other out. Turn it on only for a single instance.
-- **A transactional batch is all or nothing.** One record that the broker rejects, such as one that is too large, aborts the whole transaction. The records are then sent again, one transaction each, so that the healthy ones go through. This second round stops starting new sends 10 seconds after the `publish` began; the records it did not reach are put back without counting an attempt. After a fence, if recovery is on, the whole batch is sent again.
+- **A transactional batch is all or nothing.** One record that the broker rejects, such as one that is too large, aborts the whole transaction. The records are then sent again, one transaction each, so that the healthy ones go through. This second round stops starting new sends 10 seconds after the `publish` began; the first separate send always goes out, but the records after it that it did not reach are put back without counting an attempt. After a fence, if recovery is on, the whole batch is sent again.
 - **A slow `publish` can outlast the claim timeout.** The claim timeout is 60 seconds. In the worst case one `publish` takes longer, and then another relay may claim the same rows and send them again. [`KafkaConfig`](https://docs.rs/eventferry/latest/eventferry/kafka/struct.KafkaConfig.html) has a "Time limits" section with the numbers. With a transactional producer the whole batch must also fit into librdkafka's local queue, or it fails every time.
 - **A failed dead-letter copy is tried again for ever.** If the copy cannot be sent, the record is not marked `dead`. It stays in the outbox and is tried again every `RetryConfig::max`, with no upper limit. Watch for rows that keep coming back.
 - **A failing custom serializer.** The dead-letter copy then carries the plain JSON payload.
@@ -221,10 +224,10 @@ Retry behavior, with the defaults:
 
 | Error kind | What the relay does |
 | --- | --- |
-| `Retriable` | Retries with backoff until `max_attempts` (5), then dead-letters. |
+| `Retriable` | Retries with backoff until `max_attempts` (5). Then the record ends: with a dead-letter topic it is marked `dead` once the copy is accepted (until then it stays retryable, see above); without one, at once. |
 | `Quota` | Like `Retriable`, with the delay multiplied by 5, at most ten times the delay cap. |
 | `Backpressure` | Tries again after 1 second. No attempt is counted. |
-| `Fatal`, `Poison`, `Fenced` | No retry. The record is sent to the dead-letter topic, if there is one, and marked `dead`. |
+| `Fatal`, `Poison`, `Fenced` | No retry. The record ends at once, the way `Retriable` does after its last attempt. |
 
 ## Kafka settings
 
@@ -280,13 +283,17 @@ How the options of the TypeScript `KafkaPublisher` map to librdkafka keys, and w
 | `rawProducerConfig` | any key | `KafkaConfig::set` |
 | `onStats`, `statsIntervalMs` | none | not in 0.1.0 |
 
+TypeScript options without a row: `logger`, `hooks` and `tracer` have counterparts under other names. The publisher logs and traces through the `tracing` crate, and `RelayHooks` on the `Relay` reports publishes, failures and dead records. There is no hook for connect, disconnect, transaction aborts or fences. `driver`, `customDriver`, `customPartitioner`, `rawKafkaJsProducerConfig`, `validateTopicsOnConnect` and `admin()` do not exist here: there is one driver, and topic management is planned. `connect_timeout` is a field only Rust has: it limits reaching a broker, taking over the transactional id and committing or aborting a transaction, and defaults to 10 seconds.
+
 `deliveryTimeoutMs` is 20 seconds here on purpose. A record that is not delivered by then fails, well before the 60 second claim timeout lets another relay take it. If you raise it, read the "Time limits" section first.
 
-The publisher never picks a partition itself. It sends every record with a key and lets `murmur2_random` hash it, so one aggregate lands on one partition. Both drivers of the TypeScript publisher (`kafkajs` and `confluent`) use the same hash, so they pick the same partition.
+The publisher never picks a partition itself. It sends every record with a key and lets `murmur2_random` hash it, so one aggregate lands on one partition. Both drivers of the TypeScript publisher (`kafkajs` and `confluent`) use the same hash with their default settings, so they pick the same partition. The interop tests cover the default `kafkajs` driver. The kafkajs option `partitioner: "legacy"` hashes differently.
 
 ## Consuming the events
 
 The value is the payload as JSON, written the way `JSON.stringify` would write it. Read it with `serde_json`. The headers carry `message-id`, `aggregate-type`, `aggregate-id`, `content-type`, and `trace-id` when the row has one. Use `message-id` to drop duplicates.
+
+This needs `serde` with the feature `derive` in your own `Cargo.toml`.
 
 ```rust
 #[derive(serde::Deserialize)]

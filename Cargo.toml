@@ -7,7 +7,7 @@ license = "MIT"
 description = "Transactional outbox for Postgres and Kafka, wire-compatible with the eventferry npm packages."
 repository = "https://github.com/Eventferry/rustferry"
 readme = "README.md"
-keywords = ["outbox", "kafka", "postgres", "events", "cdc"]
+keywords = ["outbox", "kafka", "postgres", "events"]
 categories = ["database", "asynchronous"]
 include = ["/src/**", "/examples/orders.rs", "/README.md", "/CHANGELOG.md", "/LICENSE", "!._*"]
 

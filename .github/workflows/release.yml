@@ -4,6 +4,14 @@
 # an API token for a crate that does not exist yet. After that, set up Trusted Publishing for
 # this repository and workflow on crates.io; this workflow then publishes without any secret.
 #
+# Version 0.1.0 is published by hand and tagged by hand, so this workflow never tags it (a run
+# for 0.1.0 stops at `cargo publish`, because the version exists). Tag the published commit:
+#   git tag v0.1.0 <commit-that-was-published>
+#   git push origin v0.1.0
+#
+# If `publish` went through and `tag` failed, use "Re-run failed jobs" on that run: it runs only
+# `tag`, on the same commit. A new run would stop at `publish`, because the version exists.
+#
 # Three jobs, each with only the permissions it needs: the one that runs the code of every
 # dependency (tests, dry run) can neither publish nor write to the repository.
 #

@@ -96,7 +96,16 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_identifiers() {
-        for bad in ["", "1abc", "a-b", "a;drop table x", "a\"b", "şema"] {
+        for bad in [
+            "",
+            "1abc",
+            "a-b",
+            "a;drop table x",
+            "a\"b",
+            "şema",
+            "public.outbox",
+            "outbox\n",
+        ] {
             assert!(create_migration_sql(bad).is_err(), "{bad}");
             assert!(create_retention_index_sql(bad).is_err(), "{bad}");
         }

@@ -1,12 +1,17 @@
 #![cfg(feature = "postgres")]
 
+#[path = "common/conformance.rs"]
+mod conformance;
 #[path = "common/postgres.rs"]
 mod pg;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
-use eventferry::OutboxMessage;
+use chrono::{TimeDelta, Utc};
+use conformance::{ConformanceStore, Fixture, Write};
 use eventferry::postgres::{PostgresStore, create_migration_sql};
+use eventferry::{BoxError, OutboxMessage, OutboxStatus, OutboxStore};
 use serde_json::json;
 use sqlx::Row;
 
@@ -140,4 +145,302 @@ async fn payload_numbers_keep_javascript_formatting() {
     .await
     .unwrap();
     assert_eq!(payload, r#"{"big": 1000000000000000000000, "price": 1}"#);
+}
+
+// --- conformance kit -------------------------------------------------------
+
+impl ConformanceStore for PostgresStore {
+    async fn purge_done(&self, older_than: Duration, batch_size: u32) -> Result<u64, BoxError> {
+        Ok(PostgresStore::purge_done(self, older_than, batch_size, None).await?)
+    }
+}
+
+struct PgFixture {
+    db: pg::TestDb,
+    business: String,
+}
+
+impl PgFixture {
+    async fn start() -> Self {
+        let (db, _) = setup().await;
+        let business = format!("{}_business", db.table);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TABLE {business} (id text PRIMARY KEY)"
+        )))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        Self { db, business }
+    }
+}
+
+impl Fixture for PgFixture {
+    type Store = PostgresStore;
+
+    fn new_store(&self, claim_timeout: Option<Duration>) -> PostgresStore {
+        let store = PostgresStore::new(self.db.pool.clone())
+            .table(&self.db.table)
+            .unwrap();
+        match claim_timeout {
+            Some(timeout) => store.claim_timeout(timeout),
+            None => store,
+        }
+    }
+
+    async fn write_in_transaction(&self, write: Write<'_>) {
+        let store = self.new_store(None);
+        let mut tx = self.db.pool.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {} (id) VALUES ($1)",
+            self.business
+        )))
+        .bind(write.business_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        for event in write.events {
+            store.enqueue(&mut tx, event).await.unwrap();
+        }
+        if let Some(hook) = write.while_open {
+            hook.await;
+        }
+        if write.commit {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+    }
+
+    async fn business_row_exists(&self, id: &str) -> bool {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM {} WHERE id = $1)",
+            self.business
+        )))
+        .bind(id)
+        .fetch_one(&self.db.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn read_row(&self, id: i64) -> Option<(OutboxStatus, i32)> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT status, attempts FROM {} WHERE id = $1",
+            self.db.table
+        )))
+        .bind(id)
+        .fetch_optional(&self.db.pool)
+        .await
+        .unwrap()?;
+        Some((
+            OutboxStatus::from_code(row.get("status")),
+            row.get("attempts"),
+        ))
+    }
+}
+
+macro_rules! conformance_tests {
+    ($($name:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        async fn $name() {
+            conformance::$name(&PgFixture::start().await).await;
+        }
+    )+};
+}
+
+conformance_tests!(
+    transactional_enqueue_is_atomic,
+    never_double_claims_under_concurrent_relays,
+    successor_waits_until_its_head_is_done_or_dead,
+    ordering_holds_across_concurrent_relays,
+    reaper_reclaims_a_stuck_row,
+    retry_then_dead_then_dlq,
+    purge_done_removes_only_old_published_rows,
+    dead_rows_are_never_revived,
+);
+
+// --- Postgres specifics ----------------------------------------------------
+
+async fn enqueue_all(db: &pg::TestDb, store: &PostgresStore, messages: Vec<OutboxMessage>) {
+    let mut tx = db.pool.begin().await.unwrap();
+    for m in messages {
+        store.enqueue(&mut tx, m).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+fn event(aggregate_id: &str, n: i64) -> OutboxMessage {
+    OutboxMessage::new("orders", "order", aggregate_id, json!({ "n": n }))
+}
+
+/// `(status, attempts, claimed_at IS NULL)` of one row.
+async fn row_state(db: &pg::TestDb, id: i64) -> (i16, i32, bool) {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT status, attempts, claimed_at IS NULL AS unclaimed FROM {} WHERE id = $1",
+        db.table
+    )))
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    (row.get("status"), row.get("attempts"), row.get("unclaimed"))
+}
+
+/// Inserts a row the way a foreign writer could: payload and headers as raw JSON text.
+async fn insert_raw(db: &pg::TestDb, aggregate_id: &str, payload: &str, headers: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {} (aggregate_type, aggregate_id, topic, payload, headers) VALUES ('order', $1, 'orders', $2::jsonb, $3::jsonb)",
+        db.table
+    )))
+    .bind(aggregate_id)
+    .bind(payload)
+    .bind(headers)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+async fn status_of(db: &pg::TestDb, aggregate_id: &str) -> (i16, i32) {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT status, attempts FROM {} WHERE aggregate_id = $1",
+        db.table
+    )))
+    .bind(aggregate_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    (row.get("status"), row.get("attempts"))
+}
+
+#[tokio::test]
+async fn late_failure_cannot_resurrect_a_done_row() {
+    let (db, store) = setup().await;
+    enqueue_all(&db, &store, vec![event("o-1", 1)]).await;
+    let id = store.claim_batch(10).await.unwrap()[0].id;
+    store.mark_done(&[id]).await.unwrap();
+
+    let soon = Utc::now() + TimeDelta::seconds(1);
+    store.mark_failed(id, soon).await.unwrap();
+    store.mark_dead(id).await.unwrap();
+    store.requeue(id, soon).await.unwrap();
+
+    let (status, attempts, _) = row_state(&db, id).await;
+    assert_eq!((status, attempts), (2, 0));
+}
+
+#[tokio::test]
+async fn requeue_clears_the_claim_and_keeps_attempts() {
+    let (db, store) = setup().await;
+    enqueue_all(&db, &store, vec![event("o-1", 1)]).await;
+    let id = store.claim_batch(10).await.unwrap()[0].id;
+    assert_eq!(row_state(&db, id).await, (1, 0, false));
+
+    store.requeue(id, Utc::now()).await.unwrap();
+    assert_eq!(row_state(&db, id).await, (3, 0, true));
+}
+
+#[tokio::test]
+async fn fifty_claims_on_one_aggregate_return_one_row() {
+    let (db, store) = setup().await;
+    enqueue_all(&db, &store, (0..50).map(|n| event("o-1", n)).collect()).await;
+
+    let claimed = store.claim_batch(50).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].payload, json!({ "n": 0 }));
+}
+
+#[tokio::test]
+async fn empty_inputs_are_no_ops() {
+    let (_db, store) = setup().await;
+    assert!(store.claim_batch(0).await.unwrap().is_empty());
+    store.mark_done(&[]).await.unwrap();
+
+    let now = Utc::now();
+    store.mark_done(&[999_999]).await.unwrap();
+    store.mark_failed(999_999, now).await.unwrap();
+    store.mark_dead(999_999).await.unwrap();
+    store.requeue(999_999, now).await.unwrap();
+}
+
+#[tokio::test]
+async fn claimed_records_come_back_in_id_order() {
+    let (db, store) = setup().await;
+    let aggregates: Vec<String> = (0..10).map(|i| format!("o-{i}")).collect();
+    enqueue_all(
+        &db,
+        &store,
+        aggregates.iter().map(|a| event(a, 1)).collect(),
+    )
+    .await;
+
+    let claimed = store.claim_batch(10).await.unwrap();
+    assert!(claimed.windows(2).all(|w| w[0].id < w[1].id));
+    let order: Vec<_> = claimed.iter().map(|r| r.aggregate_id.clone()).collect();
+    assert_eq!(order, aggregates);
+}
+
+#[tokio::test]
+async fn non_string_header_values_become_json_text() {
+    let (db, store) = setup().await;
+    insert_raw(
+        &db,
+        "o-1",
+        r#"{"n":1}"#,
+        r#"{"retry": 3, "flag": true, "x": "y"}"#,
+    )
+    .await;
+    insert_raw(&db, "o-2", r#"{"n":2}"#, "null").await;
+
+    let claimed = store.claim_batch(10).await.unwrap();
+    assert_eq!(claimed.len(), 2);
+    let expected = BTreeMap::from([
+        ("flag".to_string(), "true".to_string()),
+        ("retry".to_string(), "3".to_string()),
+        ("x".to_string(), "y".to_string()),
+    ]);
+    assert_eq!(claimed[0].headers, expected);
+    // Headers stored as JSON null read as empty, as in TypeScript.
+    assert!(claimed[1].headers.is_empty());
+}
+
+#[tokio::test]
+async fn undecodable_payload_only_kills_its_own_row() {
+    let (db, store) = setup().await;
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    insert_raw(&db, "huge", "1e400", "{}").await;
+    insert_raw(&db, "ok", r#"{"n":1}"#, "{}").await;
+    insert_raw(&db, "deep", &deep, "{}").await;
+    insert_raw(&db, "headers", r#"{"n":2}"#, "[1]").await;
+
+    let claimed = store.claim_batch(10).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].aggregate_id, "ok");
+    for dead in ["huge", "deep", "headers"] {
+        assert_eq!(status_of(&db, dead).await, (4, 1), "{dead}");
+    }
+    assert_eq!(status_of(&db, "ok").await, (1, 0));
+}
+
+#[tokio::test]
+async fn purge_stops_at_max_rows_and_ignores_a_zero_batch() {
+    let (db, store) = setup().await;
+    enqueue_all(
+        &db,
+        &store,
+        (0..5).map(|i| event(&format!("o-{i}"), 1)).collect(),
+    )
+    .await;
+    let ids: Vec<i64> = store
+        .claim_batch(10)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    store.mark_done(&ids).await.unwrap();
+
+    let purge = |batch, max| store.purge_done(Duration::ZERO, batch, max);
+    assert_eq!(purge(0, None).await.unwrap(), 0);
+    assert_eq!(purge(2, Some(3)).await.unwrap(), 3); // the last batch is cut to what remains
+    assert_eq!(purge(2, Some(0)).await.unwrap(), 0);
+    assert_eq!(purge(10, None).await.unwrap(), 2);
 }

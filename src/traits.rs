@@ -53,7 +53,8 @@ pub trait Publisher: Send + Sync {
 
 /// Tells the relay that new work may exist, so it need not wait out the poll interval.
 pub trait WakeSource: Send + 'static {
-    /// Calls `wake.notify_one()` when new work may exist. Runs until the relay drops it.
+    /// Calls `wake.notify_one()` when new work may exist, and once after each (re)subscription,
+    /// because the relay does not wait for the source to subscribe. Runs until the relay drops it.
     fn run(self, wake: Arc<Notify>) -> impl Future<Output = ()> + Send;
 }
 

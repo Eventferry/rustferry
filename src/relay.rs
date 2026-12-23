@@ -115,6 +115,7 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
 
     /// Runs until `shutdown` completes: the running tick finishes, the wake source stops and
     /// the publisher disconnects. A failing tick is reported to the hooks and does not end the loop.
+    /// A shutdown is noticed only after `connect()` has finished.
     pub async fn run_until(
         self,
         shutdown: impl Future<Output = ()> + Send,
@@ -124,7 +125,11 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
         let mut wake_task = JoinSet::new();
         let starter = self.wake_source.lock().unwrap().take();
         if let Some(start) = starter {
-            wake_task.spawn(start(self.wake.clone()));
+            let wake_source = start(self.wake.clone());
+            wake_task.spawn(async move {
+                wake_source.await;
+                tracing::warn!("wake source stopped by itself; the relay falls back to polling");
+            });
         }
 
         let mut shutdown = pin!(shutdown);

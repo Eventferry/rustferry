@@ -542,3 +542,39 @@ async fn a_table_with_an_int_id_is_an_error_and_not_a_panic() {
     let error = store.claim_batch(10).await.unwrap_err().to_string();
     assert!(error.contains("\"id\""), "{error}");
 }
+
+/// The statement in the README must do what the text around it says.
+#[tokio::test]
+async fn the_readme_statement_puts_dead_rows_back() {
+    let (db, store) = setup().await;
+    let mut tx = db.pool.begin().await.unwrap();
+    for (aggregate, n) in [("o-1", 1), ("o-1", 2), ("o-2", 1)] {
+        store.enqueue(&mut tx, event(aggregate, n)).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    // The first event of o-1 dies, and the second one overtakes it. The other row waits for a retry.
+    let claimed = store.claim_batch(10).await.unwrap();
+    let (first, waiting) = (claimed[0].id, claimed[1].id);
+    let later = Utc::now() + TimeDelta::hours(1);
+    store.mark_dead(first).await.unwrap();
+    store.mark_failed(waiting, later).await.unwrap();
+    let overtaking = store.claim_batch(10).await.unwrap();
+    assert_eq!(overtaking.len(), 1);
+    store.mark_done(&[overtaking[0].id]).await.unwrap();
+    assert!(store.claim_batch(10).await.unwrap().is_empty());
+
+    let readme = include_str!("../README.md");
+    let (_, rest) = readme.split_once("```sql\n").expect("an SQL block");
+    let (sql, _) = rest.split_once("```").expect("its end");
+    assert!(sql.contains("orders_outbox"), "{sql}");
+    let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.replace("orders_outbox", &db.table)))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+
+    let revived = store.claim_batch(10).await.unwrap();
+    let revived: Vec<_> = revived.iter().map(|r| (r.id, r.attempts)).collect();
+    assert_eq!(revived, [(first, 0)]);
+}

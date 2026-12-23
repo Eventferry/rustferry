@@ -3,8 +3,8 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode as C};
 use crate::{PublishError, PublishErrorKind};
 
 /// Maps a librdkafka error code to a shared error kind; the union of both TypeScript classifiers but
-/// for the sequence errors. `OutOfOrderSequenceNumber` and `UnknownProducerId` are fences there, and
-/// `Retriable` here: they mean that the numbering was lost, not that another producer took over.
+/// for the sequence errors. `OutOfOrderSequenceNumber` and `UnknownProducerId` are fences in the one
+/// for kafkajs, and `Retriable` here: the numbering was lost, but no other producer took over.
 /// `Fatal` itself is not listed: see [`to_publish_error`].
 pub(crate) fn classify(code: C) -> PublishErrorKind {
     use PublishErrorKind::*;
@@ -102,7 +102,7 @@ mod tests {
             (
                 Retriable,
                 &[
-                    // The two that TypeScript calls a fence.
+                    // The two that the kafkajs classifier calls a fence.
                     C::OutOfOrderSequenceNumber,
                     C::UnknownProducerId,
                     C::Fatal,

@@ -137,7 +137,7 @@ KAFKA_BROKERS=localhost:9092 \
 cargo run --example orders --features postgres,kafka
 ```
 
-The topics `orders` and `orders.dlq` must exist, unless your broker creates topics by itself. A missing topic is a retriable error: the record is tried again with backoff, and once the attempts are used up it is dead-lettered like any other.
+The topics `orders` and `orders.dlq` must exist, unless your broker creates topics by itself. A missing topic is a retriable error: the record is tried again with backoff. If `orders` is missing, the record goes to `orders.dlq` once the attempts are used up, and is marked `dead`. If `orders.dlq` is missing too, that copy fails as well. The record is then not marked `dead`: it stays in the outbox and is tried again every `RetryConfig::max` (30 seconds by default), for ever.
 
 In a real service the `enqueue` call sits inside your own business transaction, and the relay runs in a separate task or process. `run_until` stops cleanly: the running batch finishes, then the publisher disconnects. Dropping the future of `run` instead can cut a batch short, and its rows are sent again after the claim timeout.
 
@@ -189,7 +189,7 @@ The Rust and the TypeScript relays are interchangeable. For the same table they:
 
 You can run a relay of each kind on one table at the same time. A row that failed under one relay can be finished by the other, and it keeps its attempt count and its place in the aggregate.
 
-This is tested. The [`interop/`](./interop) tests run the compiled Rust example next to the published npm packages (`@eventferry/core`, `@eventferry/postgres`, `@eventferry/kafka`, at the versions pinned in `interop/package.json`) on one Postgres and one Redpanda. They check the same SQL, the same rows, the same Kafka messages (key, value bytes, headers, partition) and the same dead-letter headers. They let both relays drain one table at once with no loss, duplicate or reordering. They show that a row which failed under one relay is finished by the other, keeping its retry state and its place in the aggregate, with the retry delay capped at 30 seconds, and that a claim older than 60 seconds is taken over. The retry defaults and the other behavior listed above come from the code and its own tests. CI runs the interop tests on every change.
+This is tested. The [`interop/`](./interop) tests run the compiled Rust example next to the published npm packages (`@eventferry/core`, `@eventferry/postgres`, `@eventferry/kafka`, at the versions pinned in `interop/package.json`) on one Postgres and one Redpanda. They check the same SQL, the same rows, the same Kafka messages (key, value bytes, headers, partition) and the same dead-letter headers. They let both relays drain one table at once with no loss, duplicate or reordering. They show that a row which failed under one relay is finished by the other, keeping its retry state and its place in the aggregate, and that a claim older than 60 seconds is taken over. A row whose dead-letter copy cannot be sent stays in the outbox, retried after at most 30 seconds. The retry defaults and the other behavior listed above come from the code and its own tests. CI runs the interop tests on every change.
 
 Two things to keep in mind:
 
@@ -283,11 +283,11 @@ How the options of the TypeScript `KafkaPublisher` map to librdkafka keys, and w
 | `rawProducerConfig` | any key | `KafkaConfig::set` |
 | `onStats`, `statsIntervalMs` | none | not in 0.1.0 |
 
-TypeScript options without a row: `logger`, `hooks` and `tracer` have counterparts under other names. The publisher logs and traces through the `tracing` crate, and `RelayHooks` on the `Relay` reports publishes, failures and dead records. There is no hook for connect, disconnect, transaction aborts or fences. `driver`, `customDriver`, `customPartitioner`, `rawKafkaJsProducerConfig`, `validateTopicsOnConnect` and `admin()` do not exist here: there is one driver, and topic management is planned. `connect_timeout` is a field only Rust has: it limits reaching a broker, taking over the transactional id and committing or aborting a transaction, and defaults to 10 seconds.
+TypeScript options without a row: `logger`, `hooks` and `tracer` have counterparts under other names. The publisher logs and traces through the `tracing` crate, and `RelayHooks` on the `Relay` reports publishes, failures and dead records. The publisher hooks `onConnect`, `onDisconnect`, `onTransactionAbort` and `onProducerFenced` have no counterpart. `driver`, `customDriver`, `customPartitioner`, `rawKafkaJsProducerConfig`, `validateTopicsOnConnect` and `admin()` do not exist here: there is one driver, and topic management is planned. `connect_timeout` is a field only Rust has: it limits reaching a broker, taking over the transactional id and committing or aborting a transaction, and defaults to 10 seconds.
 
 `deliveryTimeoutMs` is 20 seconds here on purpose. A record that is not delivered by then fails, well before the 60 second claim timeout lets another relay take it. If you raise it, read the "Time limits" section first.
 
-The publisher never picks a partition itself. It sends every record with a key and lets `murmur2_random` hash it, so one aggregate lands on one partition. Both drivers of the TypeScript publisher (`kafkajs` and `confluent`) use the same hash with their default settings, so they pick the same partition. The interop tests cover the default `kafkajs` driver. The kafkajs option `partitioner: "legacy"` hashes differently.
+The publisher never picks a partition itself. It sends every record with a key and lets `murmur2_random` hash it, so one aggregate lands on one partition. Both drivers of the TypeScript publisher (`kafkajs` and `confluent`) use the same hash with their default settings, so they pick the same partition (checked in the source of `@confluentinc/kafka-javascript` 1.9.1; the interop tests cover the default `kafkajs` driver). The kafkajs option `partitioner: "legacy"` hashes differently.
 
 ## Consuming the events
 

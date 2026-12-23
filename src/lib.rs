@@ -44,16 +44,16 @@
 
 use std::time::Duration;
 
-pub mod backoff;
-pub mod json;
+mod backoff;
+mod json;
 #[cfg(feature = "kafka")]
 pub mod kafka;
-pub mod message;
+mod message;
 #[cfg(feature = "postgres")]
 pub mod postgres;
-pub mod relay;
-pub mod traits;
-pub mod types;
+mod relay;
+mod traits;
+mod types;
 
 pub use backoff::{BackoffStrategy, RetryConfig, compute_backoff, retry_delay};
 pub use json::JsonSerializer;

@@ -10,34 +10,11 @@ use std::time::Duration;
 
 use eventferry::kafka::{KafkaConfig, KafkaPublisher};
 use eventferry::postgres::{PostgresStore, create_migration_sql};
-use eventferry::{
-    OutboxMessage, PublishError, PublishErrorKind, PublishableMessage, Publisher, Relay,
-    RetryConfig,
-};
-use kf::TestKafka;
+use eventferry::{OutboxMessage, PublishError, PublishErrorKind, Publisher, Relay, RetryConfig};
+use kf::{TestKafka, publishable as message};
 use rdkafka::mocking::MockCluster;
 use rdkafka::types::RDKafkaRespErr;
 use serde_json::json;
-
-fn message(
-    id: i64,
-    topic: &str,
-    key: &str,
-    value: &[u8],
-    headers: &[(&str, &str)],
-) -> PublishableMessage {
-    PublishableMessage {
-        topic: topic.into(),
-        key: key.into(),
-        value: value.to_vec(),
-        headers: headers
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect(),
-        record_id: id,
-        message_id: format!("m{id}"),
-    }
-}
 
 /// Java client's murmur2, the hash behind the `murmur2_random` partitioner.
 fn murmur2(data: &[u8]) -> u32 {

@@ -7,6 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
+use eventferry::{
+    JsonSerializer, OutboxRecord, OutboxStatus, PublishableMessage, build_publishable,
+};
+use futures_util::FutureExt;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
@@ -21,6 +26,40 @@ type Container = ContainerAsync<Kafka>;
 // Async mutex: it stays locked across the container start, so concurrent tests wait for one container.
 static SHARED: tokio::sync::Mutex<Weak<Container>> = tokio::sync::Mutex::const_new(Weak::new());
 static NEXT_TOPIC: AtomicUsize = AtomicUsize::new(0);
+
+/// A message with exactly this content, for tests that publish without a relay.
+pub fn publishable(
+    id: i64,
+    topic: &str,
+    key: &str,
+    value: &[u8],
+    headers: &[(&str, &str)],
+) -> PublishableMessage {
+    let record = OutboxRecord {
+        id,
+        message_id: format!("m{id}"),
+        topic: topic.into(),
+        aggregate_type: "order".into(),
+        aggregate_id: "o-1".into(),
+        key: Some(key.into()),
+        payload: serde_json::Value::Null,
+        headers: Default::default(),
+        trace_id: None,
+        status: OutboxStatus::Processing,
+        attempts: 0,
+        next_retry_at: None,
+        created_at: Utc::now(),
+        processed_at: None,
+    };
+    let built = build_publishable(&record, &JsonSerializer).now_or_never();
+    let mut message = built.expect("no await").expect("JSON");
+    message.value = value.to_vec();
+    message.headers = headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    message
+}
 
 /// A handle on the shared broker.
 pub struct TestKafka {

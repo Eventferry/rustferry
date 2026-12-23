@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 
 /// Row status; the numeric codes are shared with the TypeScript packages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OutboxStatus {
     Pending,
     Processing,
@@ -35,8 +36,10 @@ impl OutboxStatus {
     }
 }
 
-/// A message to be written to the outbox.
+/// A message to be written to the outbox. Build it with [`new`](Self::new), then set the fields you
+/// need.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct OutboxMessage {
     pub topic: String,
     pub aggregate_type: String,
@@ -87,8 +90,9 @@ pub struct OutboxRecord {
     pub processed_at: Option<DateTime<Utc>>,
 }
 
-/// A record rendered into the bytes handed to the publisher.
+/// A record rendered into the bytes handed to the publisher, by [`crate::build_publishable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PublishableMessage {
     pub topic: String,
     pub key: String,
@@ -98,13 +102,21 @@ pub struct PublishableMessage {
     pub message_id: String,
 }
 
+/// What a failed publish means for its record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PublishErrorKind {
+    /// Tried again after a backoff, until the attempts are used up.
     Retriable,
+    /// Not tried again: the client may not do this, whatever the record is.
     Fatal,
+    /// Not tried again: the record itself is refused.
     Poison,
+    /// Tried again soon without a counted attempt: the record is not at fault.
     Backpressure,
+    /// Like `Retriable`, with a longer backoff.
     Quota,
+    /// Another producer has taken over. Tried again without a counted attempt, and the relay ends.
     Fenced,
 }
 

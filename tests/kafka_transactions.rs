@@ -19,14 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use PublishErrorKind::{Backpressure, Fatal, Fenced, Poison, Retriable};
 
 fn message(id: i64, topic: &str, value: &[u8]) -> PublishableMessage {
-    PublishableMessage {
-        topic: topic.into(),
-        key: "k".into(),
-        value: value.to_vec(),
-        headers: Default::default(),
-        record_id: id,
-        message_id: format!("m{id}"),
-    }
+    kf::publishable(id, topic, "k", value, &[])
 }
 
 fn transactional(kafka: &TestKafka, id: &str) -> KafkaConfig {

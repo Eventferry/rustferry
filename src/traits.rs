@@ -46,6 +46,8 @@ pub trait Publisher: Send + Sync {
     fn connect(&self) -> impl Future<Output = Result<(), BoxError>> + Send;
     /// Sends the messages and reports one result per message. A message without a result
     /// is neither acknowledged nor retried: its row stays `processing` until the claim timeout.
+    /// An error of the whole call does the same to every row, unless it is a [`PublishError`] of the
+    /// kind `Fenced`, which counts for each message.
     fn publish(
         &self,
         messages: &[PublishableMessage],

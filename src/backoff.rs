@@ -3,6 +3,7 @@ use std::time::Duration;
 use crate::types::PublishErrorKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BackoffStrategy {
     Fixed,
     Linear,

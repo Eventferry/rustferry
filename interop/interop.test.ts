@@ -1,8 +1,5 @@
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { Relay, NoopLogger, type OutboxMessageInput } from "@eventferry/core";
-import { KafkaPublisher } from "@eventferry/kafka";
+import type { OutboxMessageInput } from "@eventferry/core";
 import {
   PostgresStore,
   createMigrationSql,
@@ -11,14 +8,11 @@ import {
 } from "@eventferry/postgres";
 import type { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import {
-  brokers,
-  collectMessages,
-  createTopic,
-  newPool,
-  uniqueName,
-  type ConsumedMessage,
-} from "./helpers.js";
+import { collectMessages, createTopic, newPool, uniqueName, type ConsumedMessage } from "./helpers.js";
+import { drained, rust, rustBin, startRustRelay, tsRelay, until, type RunningRelay } from "./relays.js";
+
+// Not provoked here, because nothing outside the process can cause them: quota errors,
+// backpressure (a full producer queue) and unknown status codes. The Rust unit tests cover them.
 
 let pool: Pool;
 
@@ -30,90 +24,43 @@ afterAll(async () => {
   await pool.end();
 });
 
-/** The Rust side: the `interop` example binary, built by `cargo build --example interop`. */
-function rustBin(): string {
-  const bin = process.env.EVENTFERRY_INTEROP_BIN;
-  if (!bin) {
-    throw new Error(
-      "EVENTFERRY_INTEROP_BIN is not set. Build the binary with " +
-        "`cargo build --example interop --features postgres,kafka` and point the variable at it; " +
-        "these tests never skip the Rust side.",
-    );
-  }
-  if (!existsSync(bin)) throw new Error(`EVENTFERRY_INTEROP_BIN does not exist: ${bin}`);
-  return bin;
-}
-
-/** Starts the binary at once; resolves with its stdout when it exits with 0. */
-function rust(args: string[], stdin = ""): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(rustBin(), args, { env: process.env, stdio: ["pipe", "pipe", "pipe"] });
-    const out: Buffer[] = [];
-    const err: Buffer[] = [];
-    child.stdout.on("data", (c: Buffer) => out.push(c));
-    child.stderr.on("data", (c: Buffer) => err.push(c));
-    child.on("error", reject);
-    child.on("close", (code) =>
-      code === 0
-        ? resolve(Buffer.concat(out).toString("utf8"))
-        : reject(new Error(`interop ${args.join(" ")} exited with ${code}: ${Buffer.concat(err)}`)),
-    );
-    child.stdin.end(stdin);
-  });
-}
-
-/** What `interop relay` prints when its table is drained. */
-async function rustRelay(table: string, dlqTopic: string): Promise<number> {
-  const out = await rust(["relay", table, dlqTopic]);
-  return (JSON.parse(out.trim().split("\n").at(-1)!) as { published: number }).published;
-}
-
 async function newTable(prefix: string): Promise<string> {
   const table = uniqueName(prefix);
   await pool.query(createMigrationSql(table));
   return table;
 }
 
-/** Waits until no row of `table` is pending, processing or failed. */
-async function drained(table: string, timeoutMs = 120_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const res = await pool.query(`SELECT count(*)::int AS open FROM ${table} WHERE status IN (0, 1, 3)`);
-    if ((res.rows[0] as { open: number }).open === 0) return;
-    if (Date.now() > deadline) throw new Error(`${table} was not drained within ${timeoutMs} ms`);
-    await new Promise((r) => setTimeout(r, 100));
-  }
-}
+type EnqueueInput = OutboxMessageInput & { traceId?: string };
 
-/** Drains `table` with the published TypeScript relay; resolves with the number of rows it published. */
-async function tsRelay(table: string, dlqTopic: string): Promise<number> {
-  const { relay, published } = tsRelayFor(table, dlqTopic);
-  await relay.start();
+/** The TypeScript store's own `enqueue`, in one transaction. */
+async function tsEnqueue(table: string, messages: EnqueueInput[]): Promise<void> {
+  const store = new PostgresStore({ pool, table });
+  const client = await pool.connect();
   try {
-    await drained(table);
+    await client.query("BEGIN");
+    for (const m of messages) await store.enqueue(client, m);
+    await client.query("COMMIT");
   } finally {
-    await relay.stop();
+    client.release();
   }
-  return published();
 }
 
-function tsRelayFor(table: string, dlqTopic: string): { relay: Relay; published: () => number } {
-  let count = 0;
-  const relay = new Relay({
-    store: new PostgresStore({ pool, table }),
-    publisher: new KafkaPublisher({ brokers: brokers() }),
-    batchSize: 10,
-    pollIntervalMs: 100,
-    dlq: { topic: dlqTopic },
-    logger: new NoopLogger(),
-    hooks: {
-      onPublished: () => {
-        count += 1;
-      },
-    },
-  });
-  return { relay, published: () => count };
+/** Runs `relay` until its table is drained and returns the record ids it published. */
+async function drainWith(relay: RunningRelay, table: string): Promise<number[]> {
+  try {
+    await drained(pool, table, [relay]);
+    return await relay.stop();
+  } finally {
+    await relay.stop().catch(() => undefined);
+  }
 }
+
+const drainRust = (table: string, dlq: string) => drainWith(startRustRelay(table, dlq), table);
+const drainTs = async (table: string, dlq: string) => {
+  const relay = tsRelay(pool, table, dlq);
+  await relay.start();
+  return drainWith(relay, table);
+};
 
 function omit(headers: Record<string, string>, names: string[]): Record<string, string> {
   return Object.fromEntries(Object.entries(headers).filter(([k]) => !names.includes(k)));
@@ -123,6 +70,8 @@ function omit(headers: Record<string, string>, names: string[]): Record<string, 
 function uuid(n: number): string {
   return `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
 }
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function byMessageId(messages: ConsumedMessage[]): Record<string, unknown> {
   return Object.fromEntries(
@@ -168,6 +117,15 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
         traceId: "4bf92f3577b34da6a3ce929d0e0e4736",
       },
       {
+        // An empty key is a key, and must stay one in the table.
+        topic: "orders.keyed",
+        aggregateType: "order",
+        aggregateId: "order-4",
+        key: "",
+        payload: { id: 4 },
+        messageId: uuid(4),
+      },
+      {
         topic: "orders.cancelled",
         aggregateType: "order",
         aggregateId: "order-3",
@@ -180,21 +138,13 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
 
     await rust(["enqueue", rustTable], messages.map((m) => JSON.stringify(m)).join("\n") + "\n");
 
-    const store = new PostgresStore({ pool, table: tsTable });
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      for (const m of messages) await store.enqueue(client, m);
-      await client.query("COMMIT");
-    } finally {
-      client.release();
-    }
+    await tsEnqueue(tsTable, messages);
 
     const cols = `message_id, aggregate_type, aggregate_id, topic, "key", payload::text, headers::text, trace_id, status, attempts`;
     const rows = async (table: string) =>
       (await pool.query(`SELECT ${cols} FROM ${table} ORDER BY id`)).rows;
     const rustRows = await rows(rustTable);
-    expect(rustRows).toHaveLength(3);
+    expect(rustRows).toHaveLength(messages.length);
     expect(rustRows).toEqual(await rows(tsTable));
   });
 
@@ -226,6 +176,8 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
       '{"ключ":1,"キー":{"ü":[1]},"a":2,"ş":"😀"}',
       '"\\u001f\\u007f\\u2028/ş😀"',
       '[null,true,false,"",{},[]]',
+      "null",
+      "true",
       '{"a":[1.50,{"z":1,"b":2}]}',
     ];
     interface Row {
@@ -234,6 +186,8 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
       key: string | null;
       headers: Record<string, string>;
       traceId: string | null;
+      /** A row a dead relay left behind: `processing`, claimed 61 s ago (the timeout is 60 s). */
+      abandoned?: boolean;
     }
     const rows: Row[] = [
       ...corpus.map((payload, i) => ({
@@ -255,30 +209,32 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
         headers: { "x-source": "checkout", "x-ünï": "ç", "content-type": "text/plain", "message-id": "spoofed" },
         traceId: "4bf92f3577b34da6a3ce929d0e0e4736",
       },
+      { aggregateId: "abandoned", payload: '{"n":5}', key: null, headers: {}, traceId: null, abandoned: true },
     ];
 
     const run = async (
       table: string,
       topic: string,
       dlq: string,
-      drain: (table: string, dlq: string) => Promise<number>,
+      drain: (table: string, dlq: string) => Promise<number[]>,
     ) => {
       await Promise.all([topic, dlq].map((t) => createTopic(t, t === topic ? 12 : 1)));
       for (const [i, r] of rows.entries()) {
         await pool.query(
-          `INSERT INTO ${table} (message_id, aggregate_type, aggregate_id, topic, "key", payload, headers, trace_id)
-           VALUES ($1, 'order', $2, $3, $4, $5::jsonb, $6::jsonb, $7)`,
-          [uuid(i), r.aggregateId, topic, r.key, r.payload, JSON.stringify(r.headers), r.traceId],
+          `INSERT INTO ${table} (message_id, aggregate_type, aggregate_id, topic, "key", payload, headers, trace_id, status, claimed_at)
+           VALUES ($1, 'order', $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8::smallint,
+                   CASE WHEN $8::smallint = 1 THEN now() - interval '61 seconds' END)`,
+          [uuid(i), r.aggregateId, topic, r.key, r.payload, JSON.stringify(r.headers), r.traceId, r.abandoned ? 1 : 0],
         );
       }
-      expect(await drain(table, dlq)).toBe(rows.length);
+      expect(await drain(table, dlq)).toHaveLength(rows.length);
       return collectMessages(topic, rows.length, 60_000, 1_000);
     };
 
     const rustTable = await newTable("orders_rust");
     const tsTable = await newTable("orders_ts");
-    const rustMessages = await run(rustTable, uniqueName("orders_rust"), uniqueName("dlq_rust"), rustRelay);
-    const tsMessages = await run(tsTable, uniqueName("orders_ts"), uniqueName("dlq_ts"), tsRelay);
+    const rustMessages = await run(rustTable, uniqueName("orders_rust"), uniqueName("dlq_rust"), drainRust);
+    const tsMessages = await run(tsTable, uniqueName("orders_ts"), uniqueName("dlq_ts"), drainTs);
 
     expect(rustMessages).toHaveLength(rows.length);
     expect(tsMessages).toHaveLength(rows.length);
@@ -304,22 +260,45 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
       [topic, perAggregate, aggregates],
     );
 
-    const rustRun = rustRelay(table, dlq); // starts the process now
-    const ts = tsRelayFor(table, dlq);
-    await ts.relay.start();
+    // The TypeScript relay joins only when the Rust relay has finished a row, so that both
+    // work on a nearly full table and the claim, SKIP LOCKED and the hand-over really race.
+    const rustRelay = startRustRelay(table, dlq);
+    const ts = tsRelay(pool, table, dlq);
     try {
-      await drained(table);
+      await until("the Rust relay to finish a row", [rustRelay], 60_000, async () => {
+        return ((await pool.query(`SELECT 1 FROM ${table} WHERE status = 2 LIMIT 1`)).rowCount ?? 0) > 0;
+      });
+      await ts.start();
+      await drained(pool, table, [rustRelay, ts]);
     } finally {
-      await ts.relay.stop();
+      await Promise.all([rustRelay.stop(), ts.stop()].map((p) => p.catch(() => undefined)));
     }
-    const rustPublished = await rustRun;
-    const tsPublished = ts.published();
+    const rustIds = new Set(await rustRelay.stop());
+    const tsIds = new Set(await ts.stop());
 
-    // Neither relay may have done the work alone, or this test would prove nothing about sharing.
-    expect(rustPublished).toBeGreaterThan(0);
-    expect(tsPublished).toBeGreaterThan(0);
-    expect(rustPublished + tsPublished).toBe(total);
-    await annotate(`published by the Rust relay: ${rustPublished}, by the TypeScript relay: ${tsPublished}`);
+    expect(rustIds.size).toBeGreaterThan(0);
+    expect(tsIds.size).toBeGreaterThan(0);
+    expect([...rustIds].filter((id) => tsIds.has(id))).toEqual([]); // no row published twice
+    const all = (await pool.query(`SELECT id::int AS id, aggregate_id FROM ${table}`)).rows as {
+      id: number;
+      aggregate_id: string;
+    }[];
+    expect(rustIds.size + tsIds.size).toBe(total);
+    expect(all.every((r) => rustIds.has(r.id) || tsIds.has(r.id))).toBe(true);
+    // The order across relays only gets tested if an aggregate passes from one relay to the other.
+    const sharedAggregates = new Set(
+      all.filter((r) => rustIds.has(r.id)).map((r) => r.aggregate_id),
+    );
+    const shared = new Set(all.filter((r) => tsIds.has(r.id) && sharedAggregates.has(r.aggregate_id)).map((r) => r.aggregate_id));
+    expect(shared.size).toBeGreaterThanOrEqual(aggregates / 2);
+    // Sharing aggregates is not enough: a relay that stops before the other starts shares them too.
+    // Walking the rows in id order, the publishing relay must change often (batches alternate).
+    const owners = [...all].sort((a, b) => a.id - b.id).map((r) => rustIds.has(r.id));
+    const switches = owners.filter((owner, i) => i > 0 && owner !== owners[i - 1]).length;
+    expect(switches).toBeGreaterThanOrEqual(10);
+    await annotate(
+      `published by the Rust relay: ${rustIds.size}, by the TypeScript relay: ${tsIds.size}; aggregates with rows from both: ${shared.size} of ${aggregates}; relay changes in id order: ${switches}`,
+    );
 
     const messages = await collectMessages(topic, total, 120_000, 3_000);
     expect(messages).toHaveLength(total);
@@ -342,7 +321,7 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
   it("dead-letters with the same headers", async () => {
     // A record the topic refuses (max.message.bytes) is poison for both relays.
     const payload = { blob: randomBytes(5_000).toString("base64") };
-    const run = async (drain: (table: string, dlq: string) => Promise<number>) => {
+    const run = async (drain: (table: string, dlq: string) => Promise<number[]>) => {
       const topic = uniqueName("orders_big");
       const dlq = uniqueName("dlq_big");
       await Promise.all([
@@ -360,8 +339,8 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
       const row = (await pool.query(`SELECT status, attempts FROM ${table}`)).rows;
       return { topic, copy: copy!, row };
     };
-    const rustRun = await run(rustRelay);
-    const tsRun = await run(tsRelay);
+    const rustRun = await run(drainRust);
+    const tsRun = await run(drainTs);
 
     // Headers whose values differ by nature (time, error text) or whose source differs per run.
     const own = [
@@ -387,5 +366,128 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
     expect(omit(rustRun.copy.headers, own)).toEqual(omit(tsRun.copy.headers, own));
     expect(rustRun.copy.key).toBe(tsRun.copy.key);
     expect(rustRun.copy.value.toString("utf8")).toBe(tsRun.copy.value.toString("utf8"));
+  });
+
+  describe.each([
+    { first: "rust", second: "ts" },
+    { first: "ts", second: "rust" },
+  ] as const)("a row that failed under the $first relay is finished by the $second relay", ({ first, second }) => {
+    it("keeps its retry state and its place in the aggregate", async () => {
+      const table = await newTable("orders_retry");
+      // The topic does not exist yet, and the broker does not create it (see containers.ts):
+      // both libraries report a retriable failure.
+      const topic = uniqueName("orders_retry");
+      const dlq = uniqueName("dlq_retry");
+      await createTopic(dlq);
+      const messages: EnqueueInput[] = [1, 2].map((n) => ({
+        topic,
+        aggregateType: "order",
+        aggregateId: "order-1",
+        payload: { n },
+      }));
+      // The first library writes the rows with its own `enqueue`; no message id is given.
+      if (first === "rust") await rust(["enqueue", table], messages.map((m) => JSON.stringify(m)).join("\n") + "\n");
+      else await tsEnqueue(table, messages);
+
+      const rows = async () =>
+        (
+          await pool.query(
+            `SELECT message_id::text, status::int, attempts,
+                    next_retry_at IS NOT NULL AS has_retry,
+                    coalesce(next_retry_at <= now() + interval '30 seconds', false) AS retry_soon,
+                    claimed_at IS NULL AS unclaimed, processed_at IS NULL AS unprocessed
+             FROM ${table} ORDER BY id`,
+          )
+        ).rows as {
+          message_id: string;
+          status: number;
+          attempts: number;
+          has_retry: boolean;
+          retry_soon: boolean;
+          unclaimed: boolean;
+          unprocessed: boolean;
+        }[];
+
+      const relay = first === "rust" ? startRustRelay(table, dlq) : tsRelay(pool, table, dlq);
+      try {
+        await relay.start?.();
+        // `failed` lasts only a moment before the relay claims the row again, so wait for the
+        // attempt and let the relay end its batch: a graceful stop leaves the row `failed`.
+        await until("the first row to fail", [relay], 120_000, async () => (await rows())[0]!.attempts >= 1);
+        await relay.stop();
+      } finally {
+        await relay.stop().catch(() => undefined);
+      }
+
+      const [head, tail] = await rows();
+      expect(head).toMatchObject({ status: 3, has_retry: true, retry_soon: true, unprocessed: true });
+      expect(head!.attempts).toBeGreaterThanOrEqual(1);
+      // The head row holds its successor back: it was never claimed.
+      expect(tail).toMatchObject({ status: 0, attempts: 0, has_retry: false, unclaimed: true });
+      const shape = [head, tail].map((r) => ({
+        status: r!.status,
+        retried: r!.attempts > 0,
+        has_retry: r!.has_retry,
+        unclaimed: r!.unclaimed,
+        unprocessed: r!.unprocessed,
+      }));
+      const attemptsBefore = head!.attempts;
+
+      await createTopic(topic);
+      await (second === "rust" ? drainRust : drainTs)(table, dlq);
+      const [done1, done2] = await rows();
+      expect([done1!.status, done2!.status]).toEqual([2, 2]);
+      expect([done1!.attempts, done2!.attempts]).toEqual([attemptsBefore, 0]); // a success counts no attempt
+      const published = await collectMessages(topic, 2, 60_000, 2_000);
+      expect(published.map((m) => JSON.parse(m.value.toString("utf8")))).toEqual([{ n: 1 }, { n: 2 }]);
+      expect(published.map((m) => m.headers["message-id"])).toEqual([done1!.message_id, done2!.message_id]);
+      expect(published.every((m) => UUID.test(m.headers["message-id"]!))).toBe(true);
+
+      // The state a failed row is left in must look the same whichever library failed it.
+      expect(shape).toEqual([
+        { status: 3, retried: true, has_retry: true, unclaimed: false, unprocessed: true },
+        { status: 0, retried: false, has_retry: false, unclaimed: true, unprocessed: true },
+      ]);
+    });
+  });
+
+  it("keeps a row whose dead letter cannot be sent", async () => {
+    // The record is too large for its topic, and the dead-letter topic refuses it as well.
+    const payload = { blob: randomBytes(5_000).toString("base64") };
+    const refuse = [{ name: "max.message.bytes", value: "1000" }];
+    const run = async (kind: "rust" | "ts") => {
+      const topic = uniqueName("orders_nodlq");
+      const dlq = uniqueName("dlq_nodlq");
+      await Promise.all([createTopic(topic, 1, refuse), createTopic(dlq, 1, refuse)]);
+      const table = await newTable("orders_nodlq");
+      await pool.query(
+        `INSERT INTO ${table} (aggregate_type, aggregate_id, topic, payload) VALUES ('order', 'order-1', $1, $2::jsonb)`,
+        [topic, JSON.stringify(payload)],
+      );
+      const relay = kind === "rust" ? startRustRelay(table, dlq) : tsRelay(pool, table, dlq);
+      const state = async () =>
+        (
+          await pool.query(
+            `SELECT status::int, attempts, extract(epoch FROM next_retry_at - now())::float8 AS retry_in FROM ${table}`,
+          )
+        ).rows[0] as { status: number; attempts: number; retry_in: number | null };
+      try {
+        await relay.start?.();
+        await until("the row to be kept for a retry", [relay], 120_000, async () => (await state()).status === 3);
+        await relay.stop();
+      } finally {
+        await relay.stop().catch(() => undefined);
+      }
+      return state();
+    };
+    const rustState = await run("rust");
+    const tsState = await run("ts");
+    for (const state of [rustState, tsState]) {
+      expect(state.status).toBe(3); // not dead: the copy was never accepted
+      expect(state.attempts).toBe(1);
+      expect(state.retry_in!).toBeGreaterThan(20); // the 30 s cap, minus the time the test took
+      expect(state.retry_in!).toBeLessThanOrEqual(30);
+    }
+    expect({ ...rustState, retry_in: 0 }).toEqual({ ...tsState, retry_in: 0 });
   });
 });

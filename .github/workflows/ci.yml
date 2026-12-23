@@ -41,6 +41,7 @@ jobs:
   # drifts from the Rust behavior fails here (Dependabot opens the PR that triggers it).
   interop:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       EVENTFERRY_INTEROP_BIN: ${{ github.workspace }}/target/debug/examples/interop

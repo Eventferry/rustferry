@@ -3,8 +3,11 @@
 //! ```text
 //! interop ddl <table> [migration|notify|retention]   # prints the SQL, no trailing newline
 //! interop enqueue <table>                            # stdin: one message as JSON per line
-//! interop relay <table> <dlq-topic>                  # drains the table, then prints a count
+//! interop relay <table> <dlq-topic>                  # drains the table, then prints the ids it published
 //! ```
+//!
+//! `relay` also ends, after finishing its batch, on SIGINT. Its last stdout line is
+//! `{"published":[<record ids>]}`; what the relay logs goes to stderr.
 //!
 //! Connection settings come from `PG_URL` and `KAFKA_BROKERS`. A message line uses the field names
 //! of the TypeScript `OutboxMessageInput`: `topic`, `aggregateType`, `aggregateId`, `payload` and
@@ -12,15 +15,14 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eventferry::kafka::{KafkaConfig, KafkaPublisher};
 use eventferry::postgres::{
     PostgresStore, create_migration_sql, create_notify_trigger_sql, create_retention_index_sql,
 };
-use eventferry::{BoxError, OutboxMessage, OutboxRecord, Relay, RelayHooks};
+use eventferry::{BoxError, OutboxMessage, OutboxRecord, PublishError, Relay, RelayHooks};
 use serde::Deserialize;
 use sqlx::postgres::PgPoolOptions;
 
@@ -52,12 +54,19 @@ impl From<Input> for OutboxMessage {
     }
 }
 
-/// Counts what the relay published, so the tests can tell which relay did the work.
-struct Count(Arc<AtomicUsize>);
+/// Remembers what the relay published, so the tests can tell which relay did which row,
+/// and logs what went wrong, so that a relay that cannot work says why.
+struct Report(Arc<Mutex<Vec<i64>>>);
 
-impl RelayHooks for Count {
-    fn on_published(&self, _: &OutboxRecord) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+impl RelayHooks for Report {
+    fn on_published(&self, record: &OutboxRecord) {
+        self.0.lock().unwrap().push(record.id);
+    }
+    fn on_failed(&self, record: &OutboxRecord, error: &PublishError, will_retry: bool) {
+        tracing::warn!(record_id = record.id, will_retry, error = %error, "publish failed");
+    }
+    fn on_dead(&self, record: &OutboxRecord, error: &PublishError) {
+        tracing::warn!(record_id = record.id, error = %error, "record is dead");
     }
 }
 
@@ -67,6 +76,10 @@ fn env(name: &str) -> Result<String, BoxError> {
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["ddl", table] => print!("{}", create_migration_sql(table)?),
@@ -121,8 +134,10 @@ async fn relay(table: &str, dlq_topic: &str) -> Result<(), BoxError> {
         .map(|b| b.rsplit("://").next().unwrap_or(b).trim().to_owned());
     let publisher = KafkaPublisher::new(KafkaConfig::new(brokers));
 
-    let published = Arc::new(AtomicUsize::new(0));
+    let published = Arc::new(Mutex::new(Vec::new()));
     let unfinished = format!("SELECT count(*) FROM {table} WHERE status IN (0, 1, 3)");
+    // Registered before the relay starts, so that an early SIGINT is not lost.
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     // Another relay may still hold rows as `processing`, so wait for those too.
     let drained = async move {
         loop {
@@ -136,13 +151,20 @@ async fn relay(table: &str, dlq_topic: &str) -> Result<(), BoxError> {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
+    let shutdown = async move {
+        tokio::select! {
+            () = drained => {}
+            _ = sigint.recv() => {}
+        }
+    };
     Relay::new(store, publisher)
         .batch_size(10)
         .poll_interval(Duration::from_millis(100))
         .dlq_topic(dlq_topic)
-        .hooks(Count(published.clone()))
-        .run_until(drained)
+        .hooks(Report(published.clone()))
+        .run_until(shutdown)
         .await?;
-    println!("{{\"published\":{}}}", published.load(Ordering::Relaxed));
+    let ids = published.lock().unwrap().clone();
+    println!("{}", serde_json::json!({ "published": ids }));
     Ok(())
 }

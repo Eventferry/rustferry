@@ -8,6 +8,8 @@ use rdkafka::config::ClientConfig;
 use rdkafka::error::KafkaError;
 use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
+use rdkafka::types::RDKafkaConfRes;
+use tokio::time::{Duration, Instant};
 use tracing::Instrument;
 
 use super::KafkaConfig;
@@ -58,13 +60,26 @@ impl KafkaPublisher {
         }
         client
             .create_with_context(self.context.clone())
-            .map_err(|e| match e {
-                // The stock message repeats the value, which may be a secret.
-                KafkaError::ClientConfig(_, desc, key, _) => {
-                    format!("invalid Kafka property {key}: {desc}").into()
+            .map_err(|e| self.property_error(e))
+    }
+
+    /// librdkafka's own error text often repeats the offending value, which may be a secret that
+    /// was set under the wrong key, so the message is built from the key and the result code.
+    fn property_error(&self, error: KafkaError) -> BoxError {
+        match error {
+            KafkaError::ClientConfig(code, desc, key, _) => {
+                if desc.contains("not supported in this build") {
+                    format!("Kafka property {key} is not supported in this build of eventferry")
+                } else if code == RDKafkaConfRes::RD_KAFKA_CONF_UNKNOWN {
+                    format!("unknown Kafka property {key}")
+                } else {
+                    format!("invalid value for Kafka property {key}")
                 }
-                other => other.into(),
-            })
+                .into()
+            }
+            KafkaError::ClientCreation(text) => redact(&text, self.config.raw_values()).into(),
+            other => other.into(),
+        }
     }
 
     /// The error of a `connect` that found no broker: where it looked, for how long, and why not.
@@ -87,6 +102,21 @@ impl KafkaPublisher {
             self.config.connect_timeout
         )
         .into()
+    }
+}
+
+impl Drop for KafkaPublisher {
+    /// Closing a client joins librdkafka's threads and may flush, so it must not run on an async worker.
+    fn drop(&mut self) {
+        let Some(producer) = self.producer.get_mut().take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || drop(producer));
+            }
+            Err(_) => drop(producer),
+        }
     }
 }
 
@@ -135,9 +165,10 @@ impl Publisher for KafkaPublisher {
             messaging.destination.name = %topic,
             messaging.batch.message_count = messages.len(),
         );
+        let started = Instant::now();
         let results = async {
             let results = send(producer, messages).await;
-            isolate_poison(results, |i| send(producer, slice::from_ref(&messages[i]))).await
+            isolate_poison(results, started, |i| send_one(producer, &messages[i])).await
         }
         .instrument(span)
         .await;
@@ -152,6 +183,13 @@ impl Publisher for KafkaPublisher {
         tokio::task::spawn_blocking(move || producer.flush(limit)).await??;
         Ok(())
     }
+}
+
+/// Replaces every occurrence of a configured value with `***`.
+fn redact<'a>(text: &str, values: impl Iterator<Item = &'a str>) -> String {
+    values
+        .filter(|v| !v.is_empty())
+        .fold(text.to_owned(), |text, v| text.replace(v, "***"))
 }
 
 /// Drops the producer on a blocking thread: dropping waits for librdkafka's threads.
@@ -199,17 +237,30 @@ async fn send(producer: &Client, messages: &[PublishableMessage]) -> Vec<Publish
     results
 }
 
+/// `send` for a single message.
+async fn send_one(producer: &Client, message: &PublishableMessage) -> PublishResult {
+    let mut results = send(producer, slice::from_ref(message)).await;
+    results.remove(0) // `send` answers once per message
+}
+
+/// How long after the start of a `publish` the second round of [`isolate_poison`] may still begin a send.
+const ISOLATION_BUDGET: Duration = Duration::from_secs(10);
+
 /// One poison record must not sink its batch mates: when two or more came back `Poison`, each is
 /// sent again alone and takes the result of its own send. The first retriable failure there means the
 /// broker is gone, so the records not yet sent again take that error instead of each waiting
 /// out a delivery timeout. Any other failure concerns its record only.
+///
+/// No further send starts once [`ISOLATION_BUDGET`] has passed since `started`; the records left
+/// get a `Backpressure` error, which the relay requeues without counting an attempt.
 async fn isolate_poison<F, Fut>(
     mut results: Vec<PublishResult>,
+    started: Instant,
     mut send_one: F,
 ) -> Vec<PublishResult>
 where
     F: FnMut(usize) -> Fut,
-    Fut: Future<Output = Vec<PublishResult>>,
+    Fut: Future<Output = PublishResult>,
 {
     let poisoned: Vec<usize> = (0..results.len())
         .filter(|&i| {
@@ -228,10 +279,15 @@ where
             results[i].outcome = Err(error.clone());
             continue;
         }
-        let mut again = send_one(i).await;
-        let Some(result) = again.pop().filter(|_| again.is_empty()) else {
-            continue; // not one result for one message: keep the first answer
-        };
+        if started.elapsed() >= ISOLATION_BUDGET {
+            results[i].outcome = Err(PublishError {
+                kind: PublishErrorKind::Backpressure,
+                class: "IsolationBudgetExceeded".into(),
+                message: "not sent again: poison isolation used up its time budget".into(),
+            });
+            continue;
+        }
+        let result = send_one(i).await;
         if let Err(e) = &result.outcome
             && e.kind == PublishErrorKind::Retriable
         {
@@ -270,10 +326,10 @@ mod tests {
     async fn run(first: Vec<PublishResult>, script: Vec<PublishResult>) -> (Vec<String>, usize) {
         let mut script: VecDeque<_> = script.into();
         let mut resent = 0;
-        let results = isolate_poison(first, |_| {
+        let results = isolate_poison(first, Instant::now(), |_| {
             resent += 1;
             let next = script.pop_front().expect("sent again more than scripted");
-            async move { vec![next] }
+            async move { next }
         })
         .await;
         let classes = results
@@ -289,6 +345,54 @@ mod tests {
     }
 
     use PublishErrorKind::{Poison, Retriable};
+
+    /// A connected publisher on a slow mock broker with a cancelled `publish` in flight, so that
+    /// closing its client has real work to do.
+    async fn busy_publisher() -> (
+        rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
+        KafkaPublisher,
+    ) {
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic("orders", 1, 1).unwrap();
+        mock.broker_round_trip_time(1, std::time::Duration::from_secs(2))
+            .unwrap();
+        let publisher = KafkaPublisher::new(KafkaConfig::new([mock.bootstrap_servers()]));
+        publisher.connect().await.unwrap();
+        let batch = [PublishableMessage {
+            topic: "orders".into(),
+            key: "k".into(),
+            value: vec![],
+            headers: Default::default(),
+            record_id: 1,
+            message_id: "m1".into(),
+        }];
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            publisher.publish(&batch),
+        )
+        .await;
+        (mock, publisher)
+    }
+
+    // Wall-clock, but relative: the same close done in place is the yardstick, not a fixed limit.
+    #[tokio::test]
+    async fn dropping_a_connected_publisher_does_not_wait_for_the_client() {
+        let (_mock, in_place) = busy_publisher().await;
+        let producer = in_place.producer.lock().await.take().unwrap();
+        let started = std::time::Instant::now();
+        drop(producer);
+        let close_time = started.elapsed();
+
+        let (_mock2, publisher) = busy_publisher().await;
+        let started = std::time::Instant::now();
+        drop(publisher);
+        let drop_time = started.elapsed();
+
+        assert!(
+            drop_time * 4 < close_time,
+            "dropping took {drop_time:?}, closing the client takes {close_time:?}"
+        );
+    }
 
     #[tokio::test]
     async fn a_single_poison_record_is_not_sent_again() {
@@ -328,6 +432,47 @@ mod tests {
             ]
         );
         assert_eq!(resent, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_second_round_stops_after_its_time_budget() {
+        let first: Vec<_> = (1..=4).map(|i| failed(i, Poison, "A")).collect();
+        let started = Instant::now();
+        let mut resent = 0;
+        let results = isolate_poison(first, started, |i| {
+            resent += 1;
+            async move {
+                tokio::time::sleep(Duration::from_secs(6)).await; // slow, but it succeeds
+                ok(i as i64 + 1)
+            }
+        })
+        .await;
+        // Sent at 0 s and 6 s; at 12 s the 10 s budget is gone.
+        assert_eq!(resent, 2);
+        let kinds: Vec<_> = results
+            .iter()
+            .map(|r| r.outcome.as_ref().err().map(|e| e.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                None,
+                None,
+                Some(PublishErrorKind::Backpressure),
+                Some(PublishErrorKind::Backpressure)
+            ]
+        );
+        let message = &results[3].outcome.as_ref().unwrap_err().message;
+        assert!(message.contains("time budget"), "{message}");
+    }
+
+    #[test]
+    fn redact_hides_configured_values_only() {
+        let text = "Failed to open /etc/hunter2.pem with key hunter2 on broker a:9092";
+        assert_eq!(
+            redact(text, ["hunter2", ""].into_iter()),
+            "Failed to open /etc/***.pem with key *** on broker a:9092"
+        );
     }
 
     #[tokio::test]

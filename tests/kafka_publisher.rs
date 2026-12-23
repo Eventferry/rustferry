@@ -96,6 +96,12 @@ async fn delivers_key_value_and_headers() {
         ]
     );
     publisher.disconnect().await.unwrap();
+    assert!(
+        publisher
+            .publish(&[message(2, &topic, "k", b"v", &[])])
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -190,7 +196,11 @@ async fn publish_span_carries_the_messaging_fields() {
     let publisher = KafkaPublisher::new(KafkaConfig::new([mock.bootstrap_servers()]));
     publisher.connect().await.unwrap();
 
-    // Thread-local subscriber on this test's own (current-thread) runtime: no other test can interfere.
+    // tracing caches whether a callsite is enabled for the whole process, and another test may have
+    // reached this one first with no subscriber. Registering the callsite now makes the dispatcher
+    // below rebuild that cache. The dispatcher is thread-local, on this test's own runtime.
+    let warm_up = [message(0, "orders", "k", b"v", &[])];
+    publisher.publish(&warm_up).await.unwrap();
     let spans = Spans::default();
     let _guard = tracing::subscriber::set_default(Registry::default().with(spans.clone()));
     let batch = [
@@ -305,11 +315,28 @@ async fn unreachable_broker_fails_connect() {
     // The error names the brokers, the timeout and the reason, never a property value.
     assert!(error.contains("127.0.0.1:1"), "{error}");
     assert!(error.contains("1s"), "{error}");
+    let reason = error.split("last error: ").nth(1);
     assert!(
-        error.to_lowercase().contains("broker"),
+        reason.is_some_and(|r| !r.is_empty()),
         "no reason in: {error}"
     );
     assert!(!error.contains("hunter2"), "{error}");
+}
+
+#[tokio::test]
+async fn bad_property_values_stay_out_of_the_connect_error() {
+    // A password set under the wrong key must not end up in an error that gets logged.
+    for key in [
+        "security.protocol",
+        "debug",
+        "partitioner",
+        "client.dns.lookup",
+    ] {
+        let publisher = KafkaPublisher::new(KafkaConfig::new(["127.0.0.1:1"]).set(key, "hunter2"));
+        let error = publisher.connect().await.unwrap_err().to_string();
+        assert!(error.contains(key), "{key}: {error}");
+        assert!(!error.contains("hunter2"), "{key}: {error}");
+    }
 }
 
 #[tokio::test]

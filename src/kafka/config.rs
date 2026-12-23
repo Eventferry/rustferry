@@ -11,9 +11,11 @@ const ALIASES: &[&[&str]] = &[
 
 /// Kafka producer settings. The defaults match the TypeScript publisher.
 ///
-/// The delivery timeout (`message.timeout.ms`) is 20 seconds because one relay tick can publish
-/// twice, the batch and then the dead-letter copies, and both must end before the 60 second claim
-/// timeout ([`crate::DEFAULT_CLAIM_TIMEOUT`]) lets another relay take the rows.
+/// The delivery timeout (`message.timeout.ms`) is 20 seconds so that a batch ends before the 60
+/// second claim timeout ([`crate::DEFAULT_CLAIM_TIMEOUT`]) lets another relay take the rows. A
+/// publish that has to send poison records again one by one starts no such send later than 10
+/// seconds after it began, so it ends within 30 seconds. A relay tick publishes the batch and then
+/// the dead-letter copies, which in the very worst case adds up to the claim timeout itself.
 #[derive(Clone)]
 pub struct KafkaConfig {
     pub brokers: Vec<String>,
@@ -45,6 +47,11 @@ impl KafkaConfig {
     pub fn set(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.properties.insert(key.into(), value.into());
         self
+    }
+
+    /// The values set with [`set`](Self::set): the ones that may be secrets.
+    pub(crate) fn raw_values(&self) -> impl Iterator<Item = &str> {
+        self.properties.values().map(String::as_str)
     }
 
     pub(crate) fn properties(&self) -> BTreeMap<String, String> {
@@ -147,6 +154,12 @@ mod tests {
             .set("transactional.id", "raw-0")
             .properties();
         assert_eq!(p["transactional.id"], "raw-0");
+    }
+
+    #[test]
+    fn raw_values_are_the_set_ones_not_our_defaults() {
+        let c = KafkaConfig::new(["a:9092"]).set("sasl.password", "hunter2");
+        assert_eq!(c.raw_values().collect::<Vec<_>>(), ["hunter2"]);
     }
 
     #[test]

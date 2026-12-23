@@ -486,7 +486,8 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
       expect(state.status).toBe(3); // not dead: the copy was never accepted
       expect(state.attempts).toBe(1);
       expect(state.retry_in!).toBeGreaterThan(20); // the 30 s cap, minus the time the test took
-      expect(state.retry_in!).toBeLessThanOrEqual(30);
+      // The relay writes the time of this machine, now() is the container's clock.
+      expect(state.retry_in!).toBeLessThan(31);
     }
     expect({ ...rustState, retry_in: 0 }).toEqual({ ...tsState, retry_in: 0 });
   });

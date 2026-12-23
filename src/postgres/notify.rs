@@ -44,6 +44,8 @@ async fn listen(url: &str, channel: &str) -> Result<PgListener, BoxError> {
     let probe = PgConnection::connect(url).await?;
     let _ = probe.close().await;
     let mut listener = PgListener::connect(url).await?;
+    // Reconnecting is done by `run`, in one place; sqlx's own eager reconnect would be a second path.
+    listener.eager_reconnect(false);
     listener.listen(channel).await?;
     Ok(listener)
 }
@@ -52,25 +54,32 @@ impl WakeSource for PostgresNotifyWaker {
     async fn run(mut self, wake: Arc<Notify>) {
         loop {
             match self.listener.try_recv().await {
-                // `None`: the connection dropped and sqlx re-listened; notifications may have
-                // been missed meanwhile, so it wakes like a notification does.
-                Ok(_) => wake.notify_one(),
-                Err(e) => {
-                    // A failed reconnect inside sqlx leaves the listener deaf or silently
-                    // behind, so it is replaced rather than retried.
-                    tracing::warn!(error = %e, channel = %self.channel, "notify connection lost; reconnecting");
-                    self.listener = loop {
-                        tokio::time::sleep(RECONNECT_DELAY).await;
-                        match listen(&self.url, &self.channel).await {
-                            Ok(listener) => break listener,
-                            Err(e) => {
-                                tracing::warn!(error = %e, channel = %self.channel, "notify reconnect failed");
-                            }
-                        }
-                    };
-                    wake.notify_one();
+                Ok(Some(_)) => wake.notify_one(),
+                // `None` and an error both mean the connection is lost. The listener is replaced
+                // rather than reused: sqlx's own reconnect is off, and a failed one leaves it deaf.
+                lost => {
+                    let error = lost.err().map(|e| e.to_string());
+                    tracing::warn!(?error, channel = %self.channel, "notify connection lost; reconnecting");
+                    self.reconnect(&wake).await;
                 }
             }
         }
+    }
+}
+
+impl PostgresNotifyWaker {
+    /// Rebuilds the listener, one second apart until it works, then wakes the relay once:
+    /// notifications sent while nobody was listening are gone.
+    async fn reconnect(&mut self, wake: &Notify) {
+        self.listener = loop {
+            tokio::time::sleep(RECONNECT_DELAY).await;
+            match listen(&self.url, &self.channel).await {
+                Ok(listener) => break listener,
+                Err(e) => {
+                    tracing::warn!(error = %e, channel = %self.channel, "notify reconnect failed");
+                }
+            }
+        };
+        wake.notify_one();
     }
 }

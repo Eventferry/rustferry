@@ -14,7 +14,7 @@ use eventferry::postgres::{
 };
 use eventferry::{OutboxMessage, Relay, WakeSource};
 use serde_json::json;
-use sqlx::ConnectOptions;
+use sqlx::{ConnectOptions, Connection};
 use tokio::sync::{Notify, oneshot};
 
 /// Table, trigger and connection url of one test; `channel` is private to the test.
@@ -102,6 +102,76 @@ async fn lost_connection_wakes_after_reconnect() {
         .await
         .expect("a reconnect must wake the relay");
     task.abort();
+}
+
+#[tokio::test]
+async fn wakes_after_failed_reconnects() {
+    let channel = "orders_outbox_failover";
+    let db = pg::TestDb::start().await;
+    // Its own database, so that refusing connections does not disturb the other tests.
+    let name = format!("{}_failover", db.table);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let url = db
+        .pool
+        .connect_options()
+        .as_ref()
+        .clone()
+        .database(&name)
+        .to_url_lossy()
+        .to_string();
+    let waker = PostgresNotifyWaker::connect(&url, channel).await.unwrap();
+    let wake = Arc::new(Notify::new());
+    let task = tokio::spawn(waker.run(wake.clone()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let allow = |allowed: bool| {
+        let sql = format!("ALTER DATABASE {name} ALLOW_CONNECTIONS {allowed}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&db.pool)
+    };
+    allow(false).await.unwrap();
+    let terminated: Vec<bool> = sqlx::query_scalar(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+    )
+    .bind(&name)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(terminated, [true]);
+
+    // The reconnect attempts fail meanwhile; nothing may wake the relay yet.
+    let early = tokio::time::timeout(Duration::from_millis(2500), wake.notified()).await;
+    assert!(
+        early.is_err(),
+        "no wake while the database refuses connections"
+    );
+
+    allow(true).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), wake.notified())
+        .await
+        .expect("the reconnect must wake the relay");
+
+    // The new listener hears a real NOTIFY.
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::query("SELECT pg_notify($1, '')")
+        .bind(channel)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), wake.notified())
+        .await
+        .expect("the rebuilt listener must not be deaf");
+
+    task.abort();
+    let _ = task.await;
+    let _ = conn.close().await;
+    let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {name} WITH (FORCE)"
+    )))
+    .execute(&db.pool)
+    .await;
 }
 
 #[tokio::test]

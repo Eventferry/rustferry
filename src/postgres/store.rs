@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use super::{InvalidIdentifier, check_identifier};
@@ -205,9 +204,33 @@ RETURNING o.id, o.message_id::text AS message_id, o.aggregate_type, o.aggregate_
 
         let mut records = Vec::with_capacity(rows.len());
         for row in &rows {
+            // Plain columns fail for the whole table (a drifted schema), never for one row:
+            // return that error and let the claim timeout hand the rows back.
             let id: i64 = row.try_get("id")?;
-            match decode(row) {
-                Ok(record) => records.push(record),
+            let payload: String = row.try_get("payload")?;
+            let headers: Option<String> = row.try_get("headers")?;
+            let record = OutboxRecord {
+                id,
+                message_id: row.try_get("message_id")?,
+                topic: row.try_get("topic")?,
+                aggregate_type: row.try_get("aggregate_type")?,
+                aggregate_id: row.try_get("aggregate_id")?,
+                key: row.try_get("key")?,
+                payload: serde_json::Value::Null,
+                headers: BTreeMap::new(),
+                trace_id: row.try_get("trace_id")?,
+                status: OutboxStatus::from_code(row.try_get("status")?),
+                attempts: row.try_get("attempts")?,
+                next_retry_at: row.try_get("next_retry_at")?,
+                created_at: row.try_get("created_at")?,
+                processed_at: row.try_get("processed_at")?,
+            };
+            match decode_json(&payload, headers.as_deref()) {
+                Ok((payload, headers)) => records.push(OutboxRecord {
+                    payload,
+                    headers,
+                    ..record
+                }),
                 Err(error) => {
                     // Never the payload itself: it may hold personal data.
                     tracing::error!(row_id = id, table = %self.table, %error, "undecodable outbox row; marking it dead");
@@ -260,25 +283,15 @@ RETURNING o.id, o.message_id::text AS message_id, o.aggregate_type, o.aggregate_
     }
 }
 
-fn decode(row: &PgRow) -> Result<OutboxRecord, BoxError> {
-    let payload: String = row.try_get("payload")?;
-    let headers: String = row.try_get("headers")?;
-    Ok(OutboxRecord {
-        id: row.try_get("id")?,
-        message_id: row.try_get("message_id")?,
-        topic: row.try_get("topic")?,
-        aggregate_type: row.try_get("aggregate_type")?,
-        aggregate_id: row.try_get("aggregate_id")?,
-        key: row.try_get("key")?,
-        payload: serde_json::from_str(&payload)?,
-        headers: decode_headers(serde_json::from_str(&headers)?)?,
-        trace_id: row.try_get("trace_id")?,
-        status: OutboxStatus::from_code(row.try_get("status")?),
-        attempts: row.try_get("attempts")?,
-        next_retry_at: row.try_get("next_retry_at")?,
-        created_at: row.try_get("created_at")?,
-        processed_at: row.try_get("processed_at")?,
-    })
+fn decode_json(
+    payload: &str,
+    headers: Option<&str>,
+) -> Result<(serde_json::Value, BTreeMap<String, String>), BoxError> {
+    let headers = match headers {
+        Some(text) => decode_headers(serde_json::from_str(text)?)?,
+        None => BTreeMap::new(), // SQL NULL, as `headers ?? {}` in TypeScript
+    };
+    Ok((serde_json::from_str(payload)?, headers))
 }
 
 /// A header value that is not a string becomes its JSON text; JSON `null` means no headers.

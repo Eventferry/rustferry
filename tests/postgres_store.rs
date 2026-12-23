@@ -339,13 +339,68 @@ async fn requeue_clears_the_claim_and_keeps_attempts() {
 }
 
 #[tokio::test]
-async fn fifty_claims_on_one_aggregate_return_one_row() {
+async fn fifty_concurrent_claims_on_one_aggregate_return_one_row() {
     let (db, store) = setup().await;
-    enqueue_all(&db, &store, (0..50).map(|n| event("o-1", n)).collect()).await;
+    // Repeated on fresh aggregates: one round alone rarely overlaps the claims.
+    for round in 0..20 {
+        let agg = format!("o-{round}");
+        enqueue_all(&db, &store, (0..5).map(|n| event(&agg, n)).collect()).await;
+        let batches = futures_util::future::join_all((0..50).map(|_| store.claim_batch(10))).await;
+        let got: Vec<_> = batches.into_iter().flat_map(|b| b.unwrap()).collect();
+        assert_eq!(got.len(), 1, "round {round}");
+        assert_eq!(got[0].payload, json!({ "n": 0 }));
+    }
+}
 
-    let claimed = store.claim_batch(50).await.unwrap();
+#[tokio::test]
+async fn schema_mismatch_is_an_error_and_kills_no_row() {
+    let (db, store) = setup().await;
+    enqueue_all(
+        &db,
+        &store,
+        (0..3).map(|i| event(&format!("o-{i}"), 1)).collect(),
+    )
+    .await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {} ALTER COLUMN created_at TYPE timestamp",
+        db.table
+    )))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    assert!(store.claim_batch(10).await.is_err());
+    let dead: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {} WHERE status = 4",
+        db.table
+    )))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(dead, 0);
+}
+
+#[tokio::test]
+async fn sql_null_headers_read_as_empty() {
+    let (db, store) = setup().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {} ALTER COLUMN headers DROP NOT NULL",
+        db.table
+    )))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {} (aggregate_type, aggregate_id, topic, payload, headers) VALUES ('order', 'o-1', 'orders', '{{}}', NULL)",
+        db.table
+    )))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let claimed = store.claim_batch(10).await.unwrap();
     assert_eq!(claimed.len(), 1);
-    assert_eq!(claimed[0].payload, json!({ "n": 0 }));
+    assert!(claimed[0].headers.is_empty());
 }
 
 #[tokio::test]

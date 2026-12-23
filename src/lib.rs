@@ -7,6 +7,8 @@ use std::time::Duration;
 pub mod backoff;
 pub mod json;
 pub mod message;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 pub mod relay;
 pub mod traits;
 pub mod types;

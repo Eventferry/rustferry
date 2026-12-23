@@ -35,7 +35,7 @@ In 0.1.0:
 - Postgres `LISTEN`/`NOTIFY` wake-ups, so the relay need not wait for its poll interval.
 - Purging of old `done` rows, and trace headers through a hook.
 
-Not in 0.1.0 yet: MySQL/MariaDB, SQL Server, WAL and binlog streaming, topic management, Schema Registry, AWS MSK IAM. They come in later releases.
+Planned, but not in 0.1.0: MySQL/MariaDB, SQL Server, WAL and binlog streaming, topic management, Schema Registry and AWS MSK IAM.
 
 Tested against Postgres 16, Apache Kafka 3.8 and Redpanda.
 
@@ -209,11 +209,11 @@ The guarantee is at least once. A crash, a timeout or a lost acknowledgement can
 
 Limits you should know before you go to production:
 
-- **One `transactional_id` per running instance.** A second producer with the same id fences the first. The fenced one stays fenced until it is restarted, and nothing it publishes succeeds. The relay treats a fence as final, so for each row it claims it tries the dead-letter copy. That cannot be sent either, so with a dead-letter topic the rows go back to `failed` and are tried again every `retry.max` (30 seconds by default). Without a dead-letter topic they are marked `dead`.
+- **One `transactional_id` per running instance.** A second producer with the same id fences the first. The fenced one stays fenced until it is restarted, and nothing it publishes succeeds. The relay treats a fence as final, so for each row it claims it tries the dead-letter copy. That cannot be sent either, so with a dead-letter topic the rows go back to `failed` and are tried again every `RetryConfig::max` (30 seconds by default). Without a dead-letter topic they are marked `dead`.
 - **`auto_recover_from_fence` is off by default.** Turned on, a fenced publisher connects again, takes its id back and sends the batch once more. That fences the other producer. Two instances that share an id would then keep throwing each other out. Turn it on only for a single instance.
 - **A transactional batch is all or nothing.** One record that the broker rejects, such as one that is too large, aborts the whole transaction. The records are then sent again, one transaction each, so that the healthy ones go through. This second round stops starting new sends 10 seconds after the `publish` began; the records it did not reach are put back without counting an attempt. After a fence, if recovery is on, the whole batch is sent again.
 - **A slow `publish` can outlast the claim timeout.** The claim timeout is 60 seconds. In the worst case one `publish` takes longer, and then another relay may claim the same rows and send them again. [`KafkaConfig`](https://docs.rs/eventferry/latest/eventferry/kafka/struct.KafkaConfig.html) has a "Time limits" section with the numbers. With a transactional producer the whole batch must also fit into librdkafka's local queue, or it fails every time.
-- **A failed dead-letter copy is tried again for ever.** If the copy cannot be sent, the record is not marked `dead`. It stays in the outbox and is tried again every `retry.max`, with no upper limit. Watch for rows that keep coming back.
+- **A failed dead-letter copy is tried again for ever.** If the copy cannot be sent, the record is not marked `dead`. It stays in the outbox and is tried again every `RetryConfig::max`, with no upper limit. Watch for rows that keep coming back.
 - **A failing custom serializer.** The dead-letter copy then carries the plain JSON payload.
 - **A row that cannot be decoded** (see difference 5) is logged and marked `dead`, with no dead-letter copy.
 
@@ -271,7 +271,7 @@ How the options of the TypeScript `KafkaPublisher` map to librdkafka keys, and w
 | `maxRequestSize` | `message.max.bytes` | librdkafka's default |
 | `compression` | `compression.codec` | `none`. `zstd` needs the feature `kafka-zstd`. |
 | `compressionLevel` | `compression.level` | librdkafka's default |
-| `partitioner` | `partitioner` | `murmur2_random`, which matches the Java client |
+| `partitioner` | `partitioner` | `murmur2_random`, the hash of the Java client and of kafkajs |
 | `ssl: true` | `security.protocol` = `ssl` (`sasl_ssl` with SASL) | plaintext |
 | `ssl.ca`, `ssl.cert`, `ssl.key`, `ssl.passphrase` | `ssl.ca.pem`, `ssl.certificate.pem`, `ssl.key.pem`, `ssl.key.password` | none. Pass the PEM text. |
 | `ssl.servername` | none | not available |
@@ -282,7 +282,7 @@ How the options of the TypeScript `KafkaPublisher` map to librdkafka keys, and w
 
 `deliveryTimeoutMs` is 20 seconds here on purpose. A record that is not delivered by then fails, well before the 60 second claim timeout lets another relay take it. If you raise it, read the "Time limits" section first.
 
-The publisher never sets the partition itself. It sends every record with a key, so one aggregate lands on one partition, the same one the TypeScript publisher would choose.
+The publisher never picks a partition itself. It sends every record with a key and lets `murmur2_random` hash it, so one aggregate lands on one partition. Both drivers of the TypeScript publisher (`kafkajs` and `confluent`) use the same hash, so they pick the same partition.
 
 ## Consuming the events
 

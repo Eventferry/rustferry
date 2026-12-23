@@ -153,6 +153,13 @@ async fn wakes_after_failed_reconnects() {
         .await
         .expect("the reconnect must wake the relay");
 
+    // Exactly one wake so far; the next one must come from the NOTIFY.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), wake.notified())
+            .await
+            .is_err(),
+        "the reconnect wakes once"
+    );
     // The new listener hears a real NOTIFY.
     let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
     sqlx::query("SELECT pg_notify($1, '')")
@@ -190,6 +197,28 @@ async fn connect_failure_is_returned() {
     .await
     .expect("a refused connection must be reported at once");
     assert!(result.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_never_answers_is_given_up_on() {
+    // Accepts the connection (the kernel does) and never says a word.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    // The paused clock advances by itself while everything waits, so this costs no real time.
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        PostgresNotifyWaker::connect(&url, "orders_outbox"),
+    )
+    .await
+    .expect("connect must give up by itself");
+    let Err(error) = result else {
+        panic!("a silent server cannot be connected to");
+    };
+    assert!(
+        error.to_string().contains("did not answer in time"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

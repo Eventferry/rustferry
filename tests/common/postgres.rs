@@ -60,7 +60,7 @@ async fn shared_container() -> Arc<Container> {
     let container = Postgres::default()
         .with_tag("16-alpine")
         // Every test's pool keeps 8 connections open; the default 100 is nearly used up by a dozen tests.
-        .with_cmd(["-c", "max_connections=400"])
+        .with_cmd(["-c", "fsync=off", "-c", "max_connections=400"])
         .start()
         .await
         .expect("start postgres");

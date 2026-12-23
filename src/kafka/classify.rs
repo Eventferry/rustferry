@@ -2,10 +2,9 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode as C};
 
 use crate::{PublishError, PublishErrorKind};
 
-/// Maps a librdkafka error code to a shared error kind; the union of both TypeScript classifiers but
-/// for the sequence errors. `OutOfOrderSequenceNumber` and `UnknownProducerId` are fences in the one
-/// for kafkajs, and `Retriable` here: the numbering was lost, but no other producer took over.
-/// `Fatal` itself is not listed: see [`to_publish_error`].
+/// Maps a librdkafka error code to a shared error kind; the union of both TypeScript classifiers.
+/// `OutOfOrderSequenceNumber` and `UnknownProducerId` are no fences but `Retriable`: the numbering
+/// was lost, but no other producer took over. `Fatal` itself is not listed: see [`to_publish_error`].
 pub(crate) fn classify(code: C) -> PublishErrorKind {
     use PublishErrorKind::*;
     match code {
@@ -58,7 +57,7 @@ mod tests {
     use rdkafka::error::{KafkaError, RDKafkaErrorCode as C};
 
     #[test]
-    fn classification_matches_the_ts_drivers_but_for_sequence_errors() {
+    fn classification_matches_the_ts_drivers() {
         let table: &[(crate::PublishErrorKind, &[C])] = &[
             (Backpressure, &[C::QueueFull]),
             (Quota, &[C::ThrottlingQuotaExceeded]),
@@ -102,7 +101,7 @@ mod tests {
             (
                 Retriable,
                 &[
-                    // The two that the kafkajs classifier calls a fence.
+                    // A lost sequence, not a lost identity.
                     C::OutOfOrderSequenceNumber,
                     C::UnknownProducerId,
                     C::Fatal,

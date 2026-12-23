@@ -235,16 +235,15 @@ Two things to keep in mind:
 
 ### Where the Rust version differs
 
-Six differences are deliberate:
+Five differences are deliberate:
 
 1. **Integers above 2^53** keep every digit, up to `u64`. The TypeScript relay rounds them, because JavaScript numbers cannot hold them. The same row can therefore reach Kafka differently from the two relays.
 2. **`dlq-error-class`** holds the name of the Rust error, for example `MessageSizeTooLarge`. JavaScript class names do not exist here.
 3. **`dlq-error-stack`** is not sent. Rust errors carry no stack. The TypeScript relay sends it only when `includeStackTraces` is on, which is off by default.
 4. **Header order** is not part of the contract. Rust writes headers in alphabetical order.
 5. **JSON deeper than 128 levels, and numbers that do not fit an `f64`** (such as `1e400`), cannot be decoded. That row is logged and marked `dead` without a dead-letter copy. The rest of its batch goes on. The log names the row id and the table, never the payload.
-6. **A fence costs no record anything, and ends the relay.** When another producer has taken over the `transactional_id`, the Rust relay puts its records back without counting an attempt and stops with an error. The TypeScript relay gives the records up, as after their last attempt, and runs on. With its default driver it also treats a lost sequence number (`OUT_OF_ORDER_SEQUENCE_NUMBER`, `UNKNOWN_PRODUCER_ID`) as a fence; Rust tries those records again.
 
-Two more change no row and no message: `purge_done` treats `max_rows` as an exact limit, while TypeScript stops after the statement that reaches it, and the dead-letter copies of a batch go out together instead of one by one.
+Three smaller ones change no message: `purge_done` treats `max_rows` as an exact limit, while TypeScript stops after the statement that reaches it; the dead-letter copies of a batch go out together instead of one by one; and records put back after a fence are due after 1 second instead of at once.
 
 ## Delivery
 
@@ -253,7 +252,7 @@ The guarantee is at least once. A crash, a timeout or a lost acknowledgement can
 Limits you should know before you go to production:
 
 - **A Kafka outage of a few minutes can use up all attempts.** Each attempt fails after 20 seconds, and there are five by default. So records start to become `dead` after roughly two to four minutes. With a dead-letter topic they stay in the outbox while Kafka is away, because the copy cannot be sent either, and go out once it is back. There is one exception: if Kafka comes back while the copies of a batch are waiting to be sent, the copies are accepted and the rows become `dead`. Nothing is lost then, but expect copies on the dead-letter topic after an outage. Set a dead-letter topic, or raise `RetryConfig::max_attempts`. To put `dead` rows back, see [below](#putting-dead-rows-back).
-- **One `transactional_id` per running instance.** A second producer with the same id fences the first, and nothing the first one publishes succeeds from then on. Its relay puts the rows in hand back, without counting an attempt, and `run` ends with an error. The other instance goes on alone. In a rolling deployment with one fixed id that means: once the new instance has connected, the old one stops with an error at its next batch, and the new one takes over its rows. There is one exception: if Kafka has just broken the old one's producer, for example over a topic it may not write to, the old one connects again and takes the id back, and the new one stops instead. No record is lost either way, but an id of its own for each instance avoids it.
+- **One `transactional_id` per running instance.** A second producer with the same id fences the first, and nothing the first one publishes succeeds from then on. Its relay puts the rows in hand back, without counting an attempt, and `run` ends with an error. The other instance goes on alone. In a rolling deployment with one fixed id that means: once the new instance has connected, the old one stops with an error at its next batch, and the new one takes over its rows. There is one exception: if Kafka has just broken the old one's producer, for example over a topic it may not write to, the old one connects again and takes the id back, and the new one stops instead. No record is lost either way, but an id of its own for each instance avoids it. The TypeScript relay with its default driver, `kafkajs`, follows the same rule from `@eventferry/core` 3.5.0 and `@eventferry/kafka` 3.6.0 on. Older versions give the records in hand up as `dead` and run on, so update them before a TypeScript and a Rust relay can meet under one id.
 - **`auto_recover_from_fence` is off by default.** Turned on, a fenced publisher connects again, takes its id back and sends the batch once more. That fences the other producer, so two instances that share an id would throw each other out. Turn it on only if there is never more than one. The relay still ends if the batch is fenced again, or if the publisher cannot connect again.
 - **A transactional batch commits as a whole or not at all.** What one bad record means for the others depends on its error:
   - The broker rejects it, for example because it is too large, or the client may not write to its topic. The records are then sent again, one transaction each, so that the healthy ones go through.

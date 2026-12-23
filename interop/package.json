@@ -10,9 +10,9 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@eventferry/core": "3.4.3",
-    "@eventferry/kafka": "3.5.5",
-    "@eventferry/postgres": "3.3.7"
+    "@eventferry/core": "3.5.0",
+    "@eventferry/kafka": "3.6.0",
+    "@eventferry/postgres": "3.4.0"
   },
   "devDependencies": {
     "@testcontainers/postgresql": "^12.2.3",

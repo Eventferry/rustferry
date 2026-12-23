@@ -39,11 +39,6 @@ pub async fn build_publishable<Z: Serializer>(
 
 /// The dead-letter copy of `base`: same key and value, triage headers added.
 /// Union of the headers the TS relay and the Kafka publisher add, minus the stack.
-// Task 3's relay is the first caller.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired up by the relay in the next task")
-)]
 pub(crate) fn dlq_message(
     record: &OutboxRecord,
     base: PublishableMessage,

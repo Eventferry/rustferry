@@ -7,13 +7,15 @@ use std::time::Duration;
 pub mod backoff;
 pub mod json;
 pub mod message;
+pub mod relay;
 pub mod traits;
 pub mod types;
 
 pub use backoff::{BackoffStrategy, RetryConfig, compute_backoff, retry_delay};
 pub use json::JsonSerializer;
 pub use message::build_publishable;
-pub use traits::Serializer;
+pub use relay::Relay;
+pub use traits::{OutboxStore, Publisher, RelayHooks, Serializer};
 pub use types::{
     BoxError, OutboxMessage, OutboxRecord, OutboxStatus, PublishError, PublishErrorKind,
     PublishResult, PublishableMessage,

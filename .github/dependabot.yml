@@ -1,0 +1,19 @@
+version: 2
+updates:
+  # A new @eventferry/* release opens a pull request that runs the interop tests against it.
+  - package-ecosystem: npm
+    directory: /interop
+    schedule:
+      interval: weekly
+    groups:
+      eventferry:
+        patterns:
+          - "@eventferry/*"
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

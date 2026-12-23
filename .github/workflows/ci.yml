@@ -36,3 +36,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Docker is preinstalled on GitHub-hosted ubuntu runners.
       - run: cargo test --all-features
+
+  # Runs the crate and the published npm packages side by side; a new npm release that
+  # drifts from the Rust behavior fails here (Dependabot opens the PR that triggers it).
+  interop:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      EVENTFERRY_INTEROP_BIN: ${{ github.workspace }}/target/debug/examples/interop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: interop/package-lock.json
+      - run: cargo build --example interop --features postgres,kafka
+      - run: npm --prefix interop ci
+      - run: npm --prefix interop test

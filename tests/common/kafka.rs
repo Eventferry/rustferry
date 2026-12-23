@@ -13,8 +13,8 @@ use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer, StreamConsumer};
 use rdkafka::message::{Headers, Message};
 use testcontainers_modules::kafka::apache::{KAFKA_PORT, Kafka};
-use testcontainers_modules::testcontainers::ContainerAsync;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
 
 type Container = ContainerAsync<Kafka>;
 
@@ -82,6 +82,7 @@ impl TestKafka {
             .set("group.id", Self::unique_topic("test-group"))
             .set("auto.offset.reset", "earliest")
             .set("enable.auto.commit", "false")
+            .set("isolation.level", "read_committed")
             .create()
             .expect("consumer");
         consumer.subscribe(&[topic]).expect("subscribe");
@@ -139,7 +140,11 @@ async fn shared_container() -> Arc<Container> {
     if let Some(container) = slot.upgrade() {
         return container;
     }
-    let container = Arc::new(Kafka::default().start().await.expect("start kafka"));
+    // The transaction log wants three brokers by default; there is one.
+    let kafka = Kafka::default()
+        .with_env_var("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
+        .with_env_var("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1");
+    let container = Arc::new(kafka.start().await.expect("start kafka"));
     *slot = Arc::downgrade(&container);
     container
 }

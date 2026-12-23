@@ -16,16 +16,25 @@ const ALIASES: &[&[&str]] = &[
 /// publish that has to send poison records again one by one starts no such send later than 10
 /// seconds after it began, so it ends within 30 seconds. A relay tick publishes the batch and then
 /// the dead-letter copies, which in the very worst case adds up to the claim timeout itself.
+///
+/// With a transactional id, connecting, committing and aborting come on top, each of them limited by
+/// `connect_timeout`, and a batch can be sent a second time. The very worst case is then longer than
+/// the claim timeout.
 #[derive(Clone)]
 pub struct KafkaConfig {
     pub brokers: Vec<String>,
     /// Defaults to `"eventferry"`.
     pub client_id: String,
-    /// Enables the transactional producer when set.
+    /// Enables the transactional producer when set. Each running instance needs its own id.
     pub transactional_id: Option<String>,
-    /// Defaults to `false`.
+    /// What to do when another producer with the same `transactional_id` has fenced this one.
+    ///
+    /// Off (the default), the publisher stays fenced: every later `publish` returns `Fenced`, so
+    /// this instance dead-letters what it claims until it is restarted. On, it connects again and
+    /// sends the batch once more. That takes the id back and fences the other producer, so two
+    /// running instances that share an id would keep throwing each other out.
     pub auto_recover_from_fence: bool,
-    /// Defaults to 10 seconds.
+    /// Limits connecting, and each commit and abort of a transaction. Defaults to 10 seconds.
     pub connect_timeout: Duration,
     properties: BTreeMap<String, String>,
 }

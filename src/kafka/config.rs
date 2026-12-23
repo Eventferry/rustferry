@@ -11,15 +11,31 @@ const ALIASES: &[&[&str]] = &[
 
 /// Kafka producer settings. The defaults match the TypeScript publisher.
 ///
-/// The delivery timeout (`message.timeout.ms`) is 20 seconds so that a batch ends before the 60
-/// second claim timeout ([`crate::DEFAULT_CLAIM_TIMEOUT`]) lets another relay take the rows. A
-/// publish that has to send poison records again one by one starts no such send later than 10
-/// seconds after it began, so it ends within 30 seconds. A relay tick publishes the batch and then
-/// the dead-letter copies, which in the very worst case adds up to the claim timeout itself.
+/// # Time limits
 ///
-/// With a transactional id, connecting, committing and aborting come on top, each of them limited by
-/// `connect_timeout`, and a batch can be sent a second time. The very worst case is then longer than
-/// the claim timeout.
+/// With the defaults and a healthy producer, one `publish` takes at most
+///
+/// * 40 seconds without a transactional id: 20 for the batch (`message.timeout.ms`) and 20 for a
+///   poison record that is sent again alone. More of those start only within the first 10 seconds.
+/// * 80 seconds with one: the same two sends, but each is a transaction of up to 40 seconds, because
+///   its commit and its abort may take `connect_timeout` each.
+///
+/// Recovery comes on top. Connecting takes up to `connect_timeout`, or twice that with a
+/// transactional id, and can happen twice in one `publish`; the first time it may have to wait as
+/// long again for a connect whose caller gave up. After a fence the batch is sent once more (see
+/// [`auto_recover_from_fence`](Self::auto_recover_from_fence)), and after a sequence error each
+/// transaction is repeated once, so a batch can go out four times. All of it together is 90 seconds
+/// without a transactional id and 300 seconds with one.
+///
+/// A relay tick publishes its batch and then the dead-letter copies, which can double these times.
+/// Once a tick outlasts the claim timeout ([`crate::DEFAULT_CLAIM_TIMEOUT`], 60 seconds), another
+/// relay may take the rows and send them again, so that consumers see them twice.
+///
+/// # Batch size
+///
+/// With a transactional id the whole batch has to fit into librdkafka's local queue
+/// (`queue.buffering.max.messages`, `queue.buffering.max.kbytes`): a larger one fails with
+/// `Backpressure` every time and never goes out.
 #[derive(Clone)]
 pub struct KafkaConfig {
     pub brokers: Vec<String>,
@@ -34,7 +50,8 @@ pub struct KafkaConfig {
     /// sends the batch once more. That takes the id back and fences the other producer, so two
     /// running instances that share an id would keep throwing each other out.
     pub auto_recover_from_fence: bool,
-    /// Limits connecting, and each commit and abort of a transaction. Defaults to 10 seconds.
+    /// Limits each of these on its own: reaching a broker, taking over the transactional id, and
+    /// committing or aborting a transaction. Defaults to 10 seconds.
     pub connect_timeout: Duration,
     properties: BTreeMap<String, String>,
 }

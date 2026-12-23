@@ -4,6 +4,7 @@
 #[path = "common/kafka.rs"]
 mod kf;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eventferry::kafka::{KafkaConfig, KafkaPublisher};
@@ -12,6 +13,8 @@ use kf::TestKafka;
 use rdkafka::mocking::{MockCluster, MockCoordinator};
 use rdkafka::producer::DefaultProducerContext;
 use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
 
 use PublishErrorKind::{Fatal, Fenced, Poison, Retriable};
 
@@ -203,6 +206,66 @@ async fn auto_recovery_retries_once() {
     publisher.disconnect().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_dropped_connect_does_not_fence_the_next() {
+    let kafka = TestKafka::start().await;
+    let topic = TestKafka::unique_topic("orders");
+    kafka.create_topic(&topic, 1, &[]).await;
+    // A proxy at the bootstrap address, which can hold a client back.
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = transactional(&kafka, "order-service-dropped-connect");
+    config.brokers = vec![proxy.local_addr().unwrap().to_string()];
+    let publisher = Arc::new(KafkaPublisher::new(config));
+
+    // Dropped as soon as its client has reached the proxy. The client lives on and waits there.
+    // It has a runtime of its own, because dropping a runtime waits for the work left behind in it.
+    let first_runtime = tokio::runtime::Runtime::new().unwrap();
+    let first = first_runtime.spawn({
+        let publisher = publisher.clone();
+        async move { publisher.connect().await }
+    });
+    let (mut held, _) = proxy.accept().await.unwrap();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let brokers = kafka.brokers.clone();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = proxy.accept().await {
+            let mut broker = TcpStream::connect(&brokers).await.unwrap();
+            tokio::spawn(async move { copy_bidirectional(&mut client, &mut broker).await });
+        }
+    });
+
+    // The first client goes on when the second one has connected, so its `init_transactions` would
+    // be the later one; or after 3 seconds, because the second one rightly waits for it.
+    let (tell, second_connected) = tokio::sync::oneshot::channel();
+    let second = async {
+        let result = publisher.connect().await;
+        let _ = tell.send(());
+        result
+    };
+    let release = async {
+        let _ = tokio::time::timeout(Duration::from_secs(3), second_connected).await;
+        let mut broker = TcpStream::connect(&kafka.brokers).await.unwrap();
+        let _ = copy_bidirectional(&mut held, &mut broker).await;
+        let first_ended = tokio::task::spawn_blocking(move || drop(first_runtime));
+        first_ended.await.unwrap();
+    };
+    let (connected, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(second, release)
+    })
+    .await
+    .expect("both clients are done within 30 seconds");
+    connected.expect("second connect");
+
+    let results = publisher
+        .publish(&[message(1, &topic, b"v")])
+        .await
+        .unwrap();
+    assert_eq!(kinds(&results), [None], "{results:?}");
+    publisher.disconnect().await.unwrap();
+}
+
 type Mock = MockCluster<'static, DefaultProducerContext>;
 
 fn mock() -> Mock {
@@ -290,8 +353,9 @@ async fn a_failure_does_not_wait_for_a_silent_broker() {
     assert_eq!(kinds(&results), [None; 2], "{results:?}");
 
     // Both brokers reject their message, but the answer of broker 2 takes 15 seconds. The one of
-    // broker 1 takes long enough for both requests to be in flight when it arrives.
-    for (broker, millis) in [(1, 500), (2, 15_000)] {
+    // broker 1 takes long enough for both requests to be in flight when it arrives. The whole
+    // `publish` is two round trips to broker 1 and the 2 seconds of the abort.
+    for (broker, millis) in [(1, 1_500), (2, 15_000)] {
         mock.broker_round_trip_time(broker, Duration::from_millis(millis))
             .unwrap();
     }
@@ -347,7 +411,41 @@ async fn a_second_fence_is_final() {
 }
 
 #[tokio::test]
-async fn isolation_ends_when_a_single_send_is_fenced() {
+async fn an_unclean_abort_in_the_second_round_spares_the_other_records() {
+    let mock = mock();
+    // One request at a time, so that the batch takes the first error and the single send the second.
+    let mut config = mock_config(&mock)
+        .set("batch.num.messages", "1")
+        .set("max.in.flight.requests.per.connection", "1");
+    config.connect_timeout = Duration::from_secs(2);
+    let publisher = connected(config).await;
+
+    // The batch and then its first record alone are rejected. The abort of the batch goes well, the
+    // one of the single send gets no answer.
+    mock.request_errors(
+        RDKafkaApiKey::Produce,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE; 2],
+    );
+    let mut aborts = vec![RDKafkaRespErr::RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE; 1000];
+    aborts[0] = RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR;
+    mock.request_errors(RDKafkaApiKey::EndTxn, &aborts);
+
+    // The other records are not known to be poison, so they must not go to the dead letters.
+    let results = publisher.publish(&batch(4)).await.unwrap();
+    assert_eq!(
+        kinds(&results),
+        [
+            Some(Poison),
+            Some(Retriable),
+            Some(Retriable),
+            Some(Retriable)
+        ],
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_second_round_never_reconnects() {
     let mock = mock();
     // One request at a time, so that the batch takes the first error and the single send the second.
     let mut config = mock_config(&mock)

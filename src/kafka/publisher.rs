@@ -38,8 +38,9 @@ type Client = FutureProducer<Context>;
 
 /// The producer, and whether the next `publish` has to replace it.
 ///
-/// Give a producer up only by dropping its slot: closing a client joins librdkafka's threads and
-/// may flush, so it must not run on an async worker, also not when a future is dropped half way.
+/// Give a producer up by dropping its slot, or inside a blocking task: closing a client joins
+/// librdkafka's threads and may flush, so it must not run on an async worker, also not when a
+/// future is dropped half way.
 #[derive(Default)]
 struct Slot {
     producer: Option<Client>,
@@ -78,6 +79,8 @@ pub struct KafkaPublisher {
     transactional: bool,
     context: Context,
     slot: tokio::sync::Mutex<Slot>,
+    /// Held while a client connects, see [`KafkaPublisher::open`].
+    opening: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl KafkaPublisher {
@@ -87,6 +90,7 @@ impl KafkaPublisher {
             config,
             context: Context::default(),
             slot: tokio::sync::Mutex::default(),
+            opening: Arc::default(),
         }
     }
 
@@ -143,29 +147,34 @@ impl KafkaPublisher {
 
     /// Connects a new producer. A transactional one takes over its transactional id, which also
     /// ends whatever the previous producer with that id left open.
+    ///
+    /// One at a time, also after a caller has dropped its future: the work goes on in its blocking
+    /// task then, and an `init_transactions` that came late would fence the next producer.
     async fn open(&self) -> Result<Slot, BoxError> {
+        let turn = self.opening.clone().lock_owned().await;
         if let Ok(mut last) = self.context.last_error.lock() {
             *last = None;
         }
         let producer = self.build_producer()?;
-        let probe = producer.clone();
-        let slot = Slot {
-            producer: Some(producer),
-            broken: false,
-        };
         let (transactional, limit) = (self.transactional, self.config.connect_timeout);
-        let reachable = tokio::task::spawn_blocking(move || {
-            let reachable = probe.client().fetch_cluster_id(limit).is_some();
-            if reachable && transactional {
-                probe.init_transactions(limit)?;
+        let slot = tokio::task::spawn_blocking(move || {
+            // Dropped in reverse order: a client that failed is closed before the turn ends, so
+            // that nothing it still tries can reach the broker later.
+            let _turn = turn;
+            let producer = producer;
+            if producer.client().fetch_cluster_id(limit).is_none() {
+                return Ok(None);
             }
-            Ok::<_, KafkaError>(reachable)
+            if transactional {
+                producer.init_transactions(limit)?;
+            }
+            Ok::<_, KafkaError>(Some(Slot {
+                producer: Some(producer),
+                broken: false,
+            }))
         })
         .await??;
-        if !reachable {
-            return Err(self.unreachable_error());
-        }
-        Ok(slot)
+        slot.ok_or_else(|| self.unreachable_error())
     }
 
     /// Closes the producer and connects a new one. If that fails the next `publish` tries again.
@@ -267,8 +276,7 @@ impl Publisher for KafkaPublisher {
             isolate_poison(results, started, |i| async move {
                 let mut slot = slot.lock().await;
                 let mut result = self.send(&mut slot, slice::from_ref(&messages[i])).await;
-                let lost = slot.broken || slot.fatal_error().is_some();
-                (result.remove(0), lost) // `send` answers once per message
+                result.remove(0) // `send` answers once per message
             })
             .await
         }
@@ -493,17 +501,17 @@ fn requires_abort(error: &KafkaError) -> bool {
     matches!(error, KafkaError::Transaction(e) if e.txn_requires_abort())
 }
 
-/// How long after the start of a `publish` the second round of [`isolate_poison`] may still begin a send.
+/// How long after the start of a `publish` the second round of [`isolate_poison`] may still begin a
+/// send, its first one aside.
 const ISOLATION_BUDGET: Duration = Duration::from_secs(10);
 
 /// One poison record must not sink its batch mates: when two or more came back `Poison`, each is
 /// sent again alone and takes the result of its own send. The first retriable failure there means the
-/// broker is gone, so the records not yet sent again take that error instead of each waiting
-/// out a delivery timeout; the same goes for a failure that costs the producer, which `send_one`
-/// reports next to its result. Any other failure concerns its record only.
+/// broker or the producer is gone, so the records not yet sent again take that error instead of each
+/// waiting out a delivery timeout. Any other failure concerns its record only.
 ///
-/// No further send starts once [`ISOLATION_BUDGET`] has passed since `started`; the records left
-/// get a `Backpressure` error, which the relay requeues without counting an attempt.
+/// After the first one, no send starts once [`ISOLATION_BUDGET`] has passed since `started`; the
+/// records left get a `Backpressure` error, which the relay requeues without counting an attempt.
 async fn isolate_poison<F, Fut>(
     mut results: Vec<PublishResult>,
     started: Instant,
@@ -511,7 +519,7 @@ async fn isolate_poison<F, Fut>(
 ) -> Vec<PublishResult>
 where
     F: FnMut(usize) -> Fut,
-    Fut: Future<Output = (PublishResult, bool)>,
+    Fut: Future<Output = PublishResult>,
 {
     let poisoned: Vec<usize> = (0..results.len())
         .filter(|&i| {
@@ -525,12 +533,14 @@ where
         return results;
     }
     let mut stopped_by: Option<PublishError> = None;
-    for i in poisoned {
+    for (nth, i) in poisoned.into_iter().enumerate() {
         if let Some(error) = &stopped_by {
             results[i].outcome = Err(error.clone());
             continue;
         }
-        if started.elapsed() >= ISOLATION_BUDGET {
+        // The first one goes out even when the batch used up the budget. Otherwise a batch that
+        // always does would come back uncounted for ever, and its poison record with it.
+        if nth > 0 && started.elapsed() >= ISOLATION_BUDGET {
             results[i].outcome = Err(PublishError {
                 kind: PublishErrorKind::Backpressure,
                 class: "IsolationBudgetExceeded".into(),
@@ -538,9 +548,9 @@ where
             });
             continue;
         }
-        let (result, producer_lost) = send_one(i).await;
+        let result = send_one(i).await;
         if let Err(e) = &result.outcome
-            && (producer_lost || e.kind == PublishErrorKind::Retriable)
+            && e.kind == PublishErrorKind::Retriable
         {
             stopped_by = Some(e.clone());
         }
@@ -580,7 +590,7 @@ mod tests {
         let results = isolate_poison(first, Instant::now(), |_| {
             resent += 1;
             let next = script.pop_front().expect("sent again more than scripted");
-            async move { (next, false) }
+            async move { next }
         })
         .await;
         let classes = results
@@ -685,23 +695,6 @@ mod tests {
         assert_eq!(resent, 1);
     }
 
-    #[tokio::test]
-    async fn isolation_stops_when_a_single_send_costs_the_producer() {
-        let first = (1..=3).map(|i| failed(i, Poison, "A")).collect();
-        let mut resent = 0;
-        let results = isolate_poison(first, Instant::now(), |_| {
-            resent += 1;
-            async { (failed(1, PublishErrorKind::Fenced, "Fenced"), true) }
-        })
-        .await;
-        assert_eq!(resent, 1);
-        let ids: Vec<_> = results.iter().map(|r| r.record_id).collect();
-        assert_eq!(ids, [1, 2, 3]);
-        for r in results {
-            assert_eq!(r.outcome.unwrap_err().class, "Fenced");
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn the_second_round_stops_after_its_time_budget() {
         let first: Vec<_> = (1..=4).map(|i| failed(i, Poison, "A")).collect();
@@ -711,7 +704,7 @@ mod tests {
             resent += 1;
             async move {
                 tokio::time::sleep(Duration::from_secs(6)).await; // slow, but it succeeds
-                (ok(i as i64 + 1), false)
+                ok(i as i64 + 1)
             }
         })
         .await;
@@ -732,6 +725,27 @@ mod tests {
         );
         let message = &results[3].outcome.as_ref().unwrap_err().message;
         assert!(message.contains("time budget"), "{message}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_record_is_sent_again_whatever_the_first_round_took() {
+        let first = (1..=3).map(|i| failed(i, Poison, "A")).collect();
+        let started = Instant::now();
+        tokio::time::advance(ISOLATION_BUDGET * 2).await;
+        let results =
+            isolate_poison(first, started, |_| async { failed(1, Poison, "TooBig") }).await;
+        let classes: Vec<_> = results
+            .iter()
+            .map(|r| r.outcome.as_ref().unwrap_err().class.as_str())
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                "TooBig",
+                "IsolationBudgetExceeded",
+                "IsolationBudgetExceeded"
+            ]
+        );
     }
 
     #[test]

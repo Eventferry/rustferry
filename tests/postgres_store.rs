@@ -512,3 +512,33 @@ async fn purge_stops_at_max_rows_and_ignores_a_zero_batch() {
     assert_eq!(purge(2, Some(0)).await.unwrap(), 0);
     assert_eq!(purge(10, None).await.unwrap(), 2);
 }
+
+#[tokio::test]
+async fn a_table_with_an_int_id_is_an_error_and_not_a_panic() {
+    let db = pg::TestDb::start().await;
+    let sql = create_migration_sql(&db.table).unwrap();
+    let narrow = sql.replace("BIGINT GENERATED", "INT GENERATED");
+    assert_ne!(sql, narrow);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(narrow))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let store = PostgresStore::new(db.pool.clone())
+        .table(&db.table)
+        .unwrap();
+    // Two rows, because a single one is never compared with another.
+    for aggregate in ["o-1", "o-2"] {
+        let insert = format!(
+            "INSERT INTO {} (aggregate_type, aggregate_id, topic, payload) \
+             VALUES ('order', $1, 'orders', '{{}}')",
+            db.table
+        );
+        sqlx::query(sqlx::AssertSqlSafe(insert))
+            .bind(aggregate)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    let error = store.claim_batch(10).await.unwrap_err().to_string();
+    assert!(error.contains("\"id\""), "{error}");
+}

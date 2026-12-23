@@ -194,13 +194,11 @@ RETURNING o.id, o.message_id::text AS message_id, o.aggregate_type, o.aggregate_
           o.status, o.attempts, o.next_retry_at, o.created_at, o.processed_at",
             t = self.table
         );
-        let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(i64::from(limit))
             .bind(self.claim_timeout.as_millis() as f64)
             .fetch_all(&self.pool)
             .await?;
-        // UPDATE ... RETURNING does not promise an order.
-        rows.sort_by_key(|row| row.get::<i64, _>("id"));
 
         let mut records = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -241,6 +239,8 @@ RETURNING o.id, o.message_id::text AS message_id, o.aggregate_type, o.aggregate_
                 }
             }
         }
+        // UPDATE ... RETURNING does not promise an order.
+        records.sort_by_key(|record| record.id);
         Ok(records)
     }
 

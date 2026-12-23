@@ -1,0 +1,15 @@
+/target
+node_modules/
+
+# Local design docs and agent config (not published)
+docs/
+.claude/
+.superpowers/
+
+# Secrets
+.env
+.env.*
+
+# macOS / exFAT side files
+._*
+.DS_Store

@@ -38,6 +38,10 @@ tokio = { version = "1", features = ["full", "test-util"] }
 tracing-subscriber = "0.3"
 
 [[example]]
+name = "orders"
+required-features = ["postgres", "kafka"]
+
+[[example]]
 name = "interop"
 required-features = ["postgres", "kafka"]
 

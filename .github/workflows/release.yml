@@ -1,0 +1,64 @@
+# Publishes the version in Cargo.toml to crates.io, then tags it. Run it by hand from `main`.
+#
+# The first release (0.1.0) is published by hand with `cargo publish`, because crates.io needs
+# an API token for a crate that does not exist yet. After that, set up Trusted Publishing for
+# this repository and workflow on crates.io; this workflow then publishes without any secret.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write # push the tag
+  id-token: write # trade the OIDC token for a short-lived crates.io token
+
+# One release at a time; a second run waits instead of racing the first.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read the version from Cargo.toml
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "eventferry") | .version')
+          [ -n "$version" ] || { echo "::error::could not read the version of eventferry"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Stop if the tag exists already
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" > /dev/null; then
+            echo "::error::the tag v$VERSION exists already; raise the version in Cargo.toml first"
+            exit 1
+          fi
+
+      # Docker is preinstalled on GitHub-hosted ubuntu runners.
+      - run: cargo test --all-features
+      - run: cargo publish --dry-run --all-features
+
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+
+      - run: cargo publish --all-features
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+      # Only after the publish succeeded, so a failed publish never leaves a tag behind.
+      - name: Tag the release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git tag "v$VERSION"
+          git push origin "v$VERSION"

@@ -1,6 +1,46 @@
 #![forbid(unsafe_code)]
 //! Transactional outbox for Postgres and Kafka, wire-compatible with the
 //! eventferry npm packages.
+//!
+//! Your service writes an event into an outbox table in the same transaction as its data. A
+//! [`Relay`] claims the rows, publishes them to Kafka and marks them done. It delivers at least
+//! once and keeps the order of each aggregate. It uses the same table and sends the same messages
+//! as the `@eventferry/*` packages for Node.js, so relays of both kinds can share one table.
+//!
+//! ```no_run
+//! # #[cfg(all(feature = "postgres", feature = "kafka"))]
+//! # async fn run(pool: sqlx::PgPool) -> Result<(), eventferry::BoxError> {
+//! use eventferry::kafka::{KafkaConfig, KafkaPublisher};
+//! use eventferry::postgres::PostgresStore;
+//! use eventferry::{OutboxMessage, Relay};
+//!
+//! let store = PostgresStore::new(pool.clone()).table("orders_outbox")?;
+//!
+//! // In your request handler: the event commits with your data, or not at all.
+//! let mut tx = pool.begin().await?;
+//! // ... write your business rows here ...
+//! let event = OutboxMessage::new("orders", "order", "order-1", serde_json::json!({ "id": "order-1" }));
+//! store.enqueue(&mut tx, event).await?;
+//! tx.commit().await?;
+//!
+//! // In a background task: ferry the rows to Kafka.
+//! let publisher = KafkaPublisher::new(KafkaConfig::new(["localhost:9092"]));
+//! Relay::new(store, publisher).dlq_topic("orders.dlq").run().await
+//! # }
+//! # fn main() {}
+//! ```
+//!
+//! # Features
+//!
+//! None is on by default. Without them the crate holds the relay, the traits and the types.
+//!
+//! * `postgres`: `PostgresStore`, `PostgresNotifyWaker` and the SQL for the table.
+//! * `kafka`: `KafkaPublisher` and `KafkaConfig`, on librdkafka.
+//! * `kafka-ssl`, `kafka-ssl-vendored`: TLS and SCRAM for Kafka, with the system's or a vendored OpenSSL.
+//! * `kafka-zstd`: the `zstd` compression codec.
+//!
+//! The [README](https://github.com/Eventferry/rustferry#readme) covers installation, delivery
+//! guarantees, how to use the crate next to the TypeScript packages, and the Kafka settings.
 
 use std::time::Duration;
 
@@ -27,3 +67,10 @@ pub use types::{
 
 /// How long a claimed record stays `processing` before another relay may take it back.
 pub const DEFAULT_CLAIM_TIMEOUT: Duration = Duration::from_secs(60);
+
+// Compiles the Rust blocks of the README. It is not part of the crate documentation: the logo
+// in its header has relative image links that docs.rs cannot resolve. The blocks use both
+// features, so they are compiled only when both are on.
+#[cfg(all(doctest, feature = "postgres", feature = "kafka"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

@@ -47,10 +47,6 @@ impl KafkaConfig {
         self
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the publisher (Task 9) is the first caller")
-    )]
     pub(crate) fn properties(&self) -> BTreeMap<String, String> {
         let mut p: BTreeMap<String, String> = [
             ("bootstrap.servers", self.brokers.join(",")),

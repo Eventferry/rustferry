@@ -2,5 +2,7 @@
 
 mod classify;
 mod config;
+mod publisher;
 
 pub use config::KafkaConfig;
+pub use publisher::KafkaPublisher;

@@ -4,10 +4,6 @@ use crate::{PublishError, PublishErrorKind};
 
 /// Maps a librdkafka error code to a shared error kind; the union of both TypeScript classifiers.
 /// `Fatal` itself is not listed: see [`to_publish_error`].
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the publisher (Task 9) is the first caller")
-)]
 pub(crate) fn classify(code: C) -> PublishErrorKind {
     use PublishErrorKind::*;
     match code {
@@ -43,10 +39,6 @@ pub(crate) fn classify(code: C) -> PublishErrorKind {
 
 /// `fatal` is the cause librdkafka reports once the producer is broken. A `Fatal` error only says
 /// that, so it is judged by that cause; without one the record is not at fault.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the publisher (Task 9) is the first caller")
-)]
 pub(crate) fn to_publish_error(error: &KafkaError, fatal: Option<C>) -> PublishError {
     let code = match error.rdkafka_error_code() {
         Some(C::Fatal) => fatal.or(Some(C::Fatal)),

@@ -3,6 +3,7 @@
 mod classify;
 mod config;
 mod publisher;
+mod transaction;
 
 pub use config::KafkaConfig;
 pub use publisher::KafkaPublisher;

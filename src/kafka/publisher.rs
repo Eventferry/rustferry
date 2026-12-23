@@ -3,7 +3,6 @@
 use std::slice;
 use std::sync::{Arc, Mutex};
 
-use futures_util::stream::{FuturesUnordered, StreamExt};
 use rdkafka::client::ClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
@@ -15,13 +14,14 @@ use tracing::Instrument;
 
 use super::KafkaConfig;
 use super::classify::to_publish_error;
+use super::transaction::send_in_transaction;
 use crate::{
     BoxError, PublishError, PublishErrorKind, PublishResult, PublishableMessage, Publisher,
 };
 
 /// Logs librdkafka's client errors and keeps the last reason, so a failed `connect` can name it.
 #[derive(Clone, Default)]
-struct Context {
+pub(super) struct Context {
     last_error: Arc<Mutex<Option<String>>>,
 }
 
@@ -34,7 +34,7 @@ impl ClientContext for Context {
     }
 }
 
-type Client = FutureProducer<Context>;
+pub(super) type Client = FutureProducer<Context>;
 
 /// The producer, and whether the next `publish` has to replace it.
 ///
@@ -199,8 +199,13 @@ impl KafkaPublisher {
         }
     }
 
-    /// Sends the messages once and reports one result per message, in input order.
-    async fn send(&self, slot: &mut Slot, messages: &[PublishableMessage]) -> Vec<PublishResult> {
+    /// Sends the messages once. Returns one result per message, in input order, and whether one
+    /// message is known to have failed the transaction of all (never without a transaction).
+    async fn send(
+        &self,
+        slot: &mut Slot,
+        messages: &[PublishableMessage],
+    ) -> (Vec<PublishResult>, bool) {
         let Some(producer) = &slot.producer else {
             // Only a fence recovery that could not connect leaves no producer here.
             let error = PublishError {
@@ -208,22 +213,25 @@ impl KafkaPublisher {
                 class: "NotConnected".into(),
                 message: "the Kafka publisher lost its connection".into(),
             };
-            return same_result(messages, &Err(error));
+            return (shared_result(messages, &Err(error), None), false);
         };
-        let results = if self.transactional {
+        let (results, one_failed) = if self.transactional {
             // Stays set when this future is dropped before the transaction has ended.
             slot.broken = true;
             let limit = self.config.connect_timeout;
             let (outcome, ended) = send_in_transaction(producer, messages, limit).await;
             slot.broken = !ended;
-            same_result(messages, &outcome)
+            let culprit = outcome.as_ref().err().and_then(|(_, culprit)| *culprit);
+            let topic = culprit.map(|i| messages[i].topic.as_str());
+            let outcome = outcome.map_err(|(error, _)| error);
+            (shared_result(messages, &outcome, topic), topic.is_some())
         } else {
-            send(producer, messages).await
+            (send(producer, messages).await, false)
         };
         if let Some(error) = fence(&results) {
             tracing::warn!(%error, records = messages.len(), "kafka producer fenced");
         }
-        results
+        (results, one_failed)
     }
 }
 
@@ -264,21 +272,22 @@ impl Publisher for KafkaPublisher {
             messaging.batch.message_count = messages.len(),
         );
         let results = async {
-            let mut results = self.send(&mut slot, messages).await;
+            let (mut results, _) = self.send(&mut slot, messages).await;
             if self.config.auto_recover_from_fence && fence(&results).is_some() {
                 match self.replace(&mut slot).await {
-                    Ok(()) => results = self.send(&mut slot, messages).await,
+                    Ok(()) => (results, _) = self.send(&mut slot, messages).await,
                     Err(error) => tracing::warn!(%error, "no new kafka producer after a fence"),
                 }
             }
             // The sends run one after the other; the lock only lends the slot to each in turn.
             let slot = &tokio::sync::Mutex::new(&mut *slot);
-            isolate_poison(results, started, |i| async move {
+            let send_one = |i| async move {
                 let mut slot = slot.lock().await;
-                let mut result = self.send(&mut slot, slice::from_ref(&messages[i])).await;
-                result.remove(0) // `send` answers once per message
-            })
-            .await
+                let message = slice::from_ref(&messages[i]);
+                let (mut result, its_fault) = self.send(&mut slot, message).await;
+                (result.remove(0), its_fault) // `send` answers once per message
+            };
+            isolate(messages, results, self.transactional, started, send_one).await
         }
         .instrument(span)
         .await;
@@ -319,21 +328,40 @@ fn fence(results: &[PublishResult]) -> Option<&PublishError> {
     errors.find(|e| e.kind == PublishErrorKind::Fenced)
 }
 
-fn same_result(
+/// Gives every message the outcome of their transaction; `topic` as in [`shared_error`].
+fn shared_result(
     messages: &[PublishableMessage],
     outcome: &Result<(), PublishError>,
+    topic: Option<&str>,
 ) -> Vec<PublishResult> {
     messages
         .iter()
         .map(|m| PublishResult {
             record_id: m.record_id,
-            outcome: outcome.clone(),
+            outcome: outcome.clone().map_err(|e| shared_error(&e, topic, m)),
         })
         .collect()
 }
 
+/// What the error of a failed transaction means for `m`. If a message for `topic` caused it, a
+/// record of another topic is not at fault and must not count an attempt, or a missing topic would
+/// use up those of the healthy ones. By topic, because what one message for it met awaits them all.
+fn shared_error(error: &PublishError, topic: Option<&str>, m: &PublishableMessage) -> PublishError {
+    use PublishErrorKind::{Backpressure, Quota, Retriable};
+    match topic {
+        Some(topic) if topic != m.topic && matches!(error.kind, Retriable | Quota) => {
+            PublishError {
+                kind: Backpressure,
+                class: "TransactionAborted".into(),
+                message: format!("a message for topic {topic} failed the transaction: {error}"),
+            }
+        }
+        _ => error.clone(),
+    }
+}
+
 /// Queues a message and returns its delivery.
-fn enqueue(
+pub(super) fn enqueue(
     producer: &Client,
     m: &PublishableMessage,
 ) -> KafkaResult<impl Future<Output = KafkaResult<()>> + use<>> {
@@ -371,171 +399,64 @@ async fn send(producer: &Client, messages: &[PublishableMessage]) -> Vec<Publish
             Ok(delivery) => delivery.await,
             Err(e) => Err(e),
         };
+        let outcome = outcome.map_err(|e| {
+            let mut error = to_publish_error(&e, fatal());
+            // Without a transactional id nobody can take over: only the numbering was lost.
+            if error.kind == PublishErrorKind::Fenced {
+                error.kind = PublishErrorKind::Retriable;
+            }
+            error
+        });
         results.push(PublishResult {
             record_id: m.record_id,
-            outcome: outcome.map_err(|e| to_publish_error(&e, fatal())),
+            outcome,
         });
     }
     results
 }
 
-/// Runs a transaction call, which blocks, on a blocking thread.
-async fn blocking(
-    producer: &Client,
-    call: impl FnOnce(&Client) -> KafkaResult<()> + Send + 'static,
-) -> KafkaResult<()> {
-    let producer = producer.clone();
-    tokio::task::spawn_blocking(move || call(&producer))
-        .await
-        .unwrap_or(Err(KafkaError::Canceled))
-}
-
-/// Sends the messages in one transaction. Returns the outcome they share, and whether the
-/// transaction has ended for certain, so that the producer can begin another one.
-async fn send_in_transaction(
-    producer: &Client,
-    messages: &[PublishableMessage],
-    limit: Duration,
-) -> (Result<(), PublishError>, bool) {
-    let (mut outcome, mut ended) = transact(producer, messages, limit).await;
-    // A message the broker rejected leaves a gap in the sequence numbers, and the next transaction
-    // runs into it. Its abort repairs the producer, so repeat it once: without that, healthy records
-    // would be dead-lettered as `Fenced`.
-    if ended && outcome.as_ref().is_err_and(is_sequence_error) {
-        (outcome, ended) = transact(producer, messages, limit).await;
-    }
-    let outcome = outcome.map_err(|e| match producer.client().fatal_error() {
-        // This is the cause, whatever the first failure looked like.
-        Some((cause, _)) => to_publish_error(&KafkaError::Global(cause), None),
-        None => to_publish_error(&e, None),
-    });
-    (outcome, ended)
-}
-
-async fn transact(
-    producer: &Client,
-    messages: &[PublishableMessage],
-    limit: Duration,
-) -> (KafkaResult<()>, bool) {
-    if let Err(e) = blocking(producer, |p| p.begin_transaction()).await {
-        return (Err(e), false);
-    }
-    let error = match deliver_all(producer, messages).await {
-        Ok(()) => match blocking(producer, move |p| p.commit_transaction(limit)).await {
-            Ok(()) => return (Ok(()), true),
-            Err(e) if requires_abort(&e) => e,
-            // Unknown outcome: the commit may still go through.
-            Err(e) => return (Err(e), false),
-        },
-        Err(e) => abort_reason(producer, e).await,
-    };
-    let aborted = blocking(producer, move |p| abort(p, limit)).await;
-    let records = messages.len();
-    match &aborted {
-        Ok(()) => tracing::warn!(%error, records, "kafka transaction aborted"),
-        Err(abort_error) => {
-            tracing::warn!(%error, %abort_error, records, "kafka transaction not aborted cleanly");
-        }
-    }
-    (Err(error), aborted.is_ok())
-}
-
-/// How long one abort call may take before [`abort`] makes the next one.
-const ABORT_STEP: Duration = Duration::from_millis(250);
-
-/// Aborts within `limit`, in short calls that resume each other. librdkafka purges its queue only
-/// when a call starts, and a request in flight can fail after that and put its messages back. They
-/// are never sent, so a single call would wait for them until its time is up.
-fn abort(producer: &Client, limit: Duration) -> KafkaResult<()> {
-    let started = std::time::Instant::now();
-    loop {
-        let left = limit.saturating_sub(started.elapsed());
-        match producer.abort_transaction(left.min(ABORT_STEP)) {
-            Err(KafkaError::Transaction(e))
-                if e.code() == RDKafkaErrorCode::OperationTimedOut && left > ABORT_STEP => {}
-            aborted => return aborted,
-        }
-    }
-}
-
-/// Queues the messages in order and waits for their deliveries. The first failure in time ends it:
-/// one failed message fails the transaction, so there is no point in waiting for the others.
-async fn deliver_all(producer: &Client, messages: &[PublishableMessage]) -> KafkaResult<()> {
-    let mut deliveries = FuturesUnordered::new();
-    for m in messages {
-        deliveries.push(enqueue(producer, m)?);
-    }
-    while let Some(delivery) = deliveries.next().await {
-        delivery?;
-    }
-    Ok(())
-}
-
-/// Once a transaction has failed, librdkafka purges what is queued and refuses what follows. These
-/// errors can arrive before the one that caused them, or without it, so ask for the cause: `begin`
-/// changes nothing in an open transaction, and is refused with the error that failed it.
-async fn abort_reason(producer: &Client, error: KafkaError) -> KafkaError {
-    use RDKafkaErrorCode::{PurgeInflight, PurgeQueue, State};
-    if !matches!(
-        error.rdkafka_error_code(),
-        Some(PurgeQueue | PurgeInflight | State)
-    ) {
-        return error;
-    }
-    match blocking(producer, |p| p.begin_transaction()).await {
-        Err(cause) if requires_abort(&cause) => cause,
-        _ => error,
-    }
-}
-
-/// The errors that make librdkafka renew the producer epoch, and with it the numbering, on abort.
-fn is_sequence_error(error: &KafkaError) -> bool {
-    use RDKafkaErrorCode::{OutOfOrderSequenceNumber, UnknownProducerId};
-    matches!(
-        error.rdkafka_error_code(),
-        Some(OutOfOrderSequenceNumber | UnknownProducerId)
-    )
-}
-
-fn requires_abort(error: &KafkaError) -> bool {
-    matches!(error, KafkaError::Transaction(e) if e.txn_requires_abort())
-}
-
-/// How long after the start of a `publish` the second round of [`isolate_poison`] may still begin a
-/// send, its first one aside.
+/// How long after the start of a `publish` the second round of [`isolate`] may still begin a send,
+/// its first one aside.
 const ISOLATION_BUDGET: Duration = Duration::from_secs(10);
 
-/// One poison record must not sink its batch mates: when two or more came back `Poison`, each is
-/// sent again alone and takes the result of its own send. The first retriable failure there means the
-/// broker or the producer is gone, so the records not yet sent again take that error instead of each
-/// waiting out a delivery timeout. Any other failure concerns its record only.
+/// One bad record must not sink its batch mates: when two or more came back `Poison`, each is sent
+/// again alone and takes the result of its own send. A transaction gives all its records one error, so
+/// there this goes for `Fatal` too, such as a topic this client may not write to.
+///
+/// The first retriable failure there means the broker or the producer is gone, so the records not yet
+/// sent again share that error (see [`shared_error`]) instead of each waiting out a delivery timeout.
+/// Any other failure concerns its record only.
 ///
 /// After the first one, no send starts once [`ISOLATION_BUDGET`] has passed since `started`; the
 /// records left get a `Backpressure` error, which the relay requeues without counting an attempt.
-async fn isolate_poison<F, Fut>(
+///
+/// `send_one` also says whether the message is known to be at fault, as [`KafkaPublisher::send`].
+async fn isolate<F, Fut>(
+    messages: &[PublishableMessage],
     mut results: Vec<PublishResult>,
+    transactional: bool,
     started: Instant,
     mut send_one: F,
 ) -> Vec<PublishResult>
 where
     F: FnMut(usize) -> Fut,
-    Fut: Future<Output = PublishResult>,
+    Fut: Future<Output = (PublishResult, bool)>,
 {
-    let poisoned: Vec<usize> = (0..results.len())
-        .filter(|&i| {
-            results[i]
-                .outcome
-                .as_ref()
-                .is_err_and(|e| e.kind == PublishErrorKind::Poison)
-        })
+    let send_again = |e: &PublishError| match e.kind {
+        PublishErrorKind::Poison => true,
+        PublishErrorKind::Fatal => transactional,
+        _ => false,
+    };
+    let suspects: Vec<usize> = (0..results.len())
+        .filter(|&i| results[i].outcome.as_ref().is_err_and(send_again))
         .collect();
-    if poisoned.len() < 2 {
+    if suspects.len() < 2 {
         return results;
     }
-    let mut stopped_by: Option<PublishError> = None;
-    for (nth, i) in poisoned.into_iter().enumerate() {
-        if let Some(error) = &stopped_by {
-            results[i].outcome = Err(error.clone());
+    let mut stopped_by: Option<(PublishError, Option<&str>)> = None;
+    for (nth, i) in suspects.into_iter().enumerate() {
+        if let Some((error, topic)) = &stopped_by {
+            results[i].outcome = Err(shared_error(error, *topic, &messages[i]));
             continue;
         }
         // The first one goes out even when the batch used up the budget. Otherwise a batch that
@@ -544,15 +465,17 @@ where
             results[i].outcome = Err(PublishError {
                 kind: PublishErrorKind::Backpressure,
                 class: "IsolationBudgetExceeded".into(),
-                message: "not sent again: poison isolation used up its time budget".into(),
+                message: "not sent again: the time budget for sending records alone is used up"
+                    .into(),
             });
             continue;
         }
-        let result = send_one(i).await;
+        let (result, its_fault) = send_one(i).await;
         if let Err(e) = &result.outcome
             && e.kind == PublishErrorKind::Retriable
         {
-            stopped_by = Some(e.clone());
+            let topic = its_fault.then_some(messages[i].topic.as_str());
+            stopped_by = Some((e.clone(), topic));
         }
         results[i] = result;
     }
@@ -582,15 +505,31 @@ mod tests {
         }
     }
 
-    /// Runs the rule with `script` as the answers of the second round; returns the final classes
-    /// (`ok` for a success) and how many records were sent again.
+    fn message(id: i64) -> PublishableMessage {
+        PublishableMessage {
+            topic: "orders".into(),
+            key: "k".into(),
+            value: vec![],
+            headers: Default::default(),
+            record_id: id,
+            message_id: format!("m{id}"),
+        }
+    }
+
+    fn messages(n: i64) -> Vec<PublishableMessage> {
+        (1..=n).map(message).collect()
+    }
+
+    /// Runs the rule outside a transaction, with `script` as the answers of the second round;
+    /// returns the final classes (`ok` for a success) and how many records were sent again.
     async fn run(first: Vec<PublishResult>, script: Vec<PublishResult>) -> (Vec<String>, usize) {
         let mut script: VecDeque<_> = script.into();
         let mut resent = 0;
-        let results = isolate_poison(first, Instant::now(), |_| {
+        let messages = messages(first.len() as i64);
+        let results = isolate(&messages, first, false, Instant::now(), |_| {
             resent += 1;
             let next = script.pop_front().expect("sent again more than scripted");
-            async move { next }
+            async move { (next, false) }
         })
         .await;
         let classes = results
@@ -605,7 +544,7 @@ mod tests {
         (classes, resent)
     }
 
-    use PublishErrorKind::{Poison, Retriable};
+    use PublishErrorKind::{Fatal, Poison, Retriable};
 
     /// A connected publisher on a slow mock broker with a cancelled `publish` in flight, so that
     /// closing its client has real work to do.
@@ -619,14 +558,7 @@ mod tests {
             .unwrap();
         let publisher = KafkaPublisher::new(KafkaConfig::new([mock.bootstrap_servers()]));
         publisher.connect().await.unwrap();
-        let batch = [PublishableMessage {
-            topic: "orders".into(),
-            key: "k".into(),
-            value: vec![],
-            headers: Default::default(),
-            record_id: 1,
-            message_id: "m1".into(),
-        }];
+        let batch = messages(1);
         let _ = tokio::time::timeout(
             std::time::Duration::from_millis(50),
             publisher.publish(&batch),
@@ -653,6 +585,20 @@ mod tests {
             drop_time * 4 < close_time,
             "dropping took {drop_time:?}, closing the client takes {close_time:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_fatal_error_is_judged_per_record_only_in_a_transaction() {
+        for (transactional, expected) in [(false, ["Denied"; 2]), (true, ["Alone"; 2])] {
+            let first = vec![failed(1, Fatal, "Denied"), failed(2, Fatal, "Denied")];
+            let alone = |_| async { (failed(1, Fatal, "Alone"), true) };
+            let batch = messages(2);
+            let results = isolate(&batch, first, transactional, Instant::now(), alone).await;
+            let classes = results
+                .iter()
+                .map(|r| &r.outcome.as_ref().unwrap_err().class);
+            assert_eq!(classes.collect::<Vec<_>>(), expected);
+        }
     }
 
     #[tokio::test]
@@ -700,11 +646,11 @@ mod tests {
         let first: Vec<_> = (1..=4).map(|i| failed(i, Poison, "A")).collect();
         let started = Instant::now();
         let mut resent = 0;
-        let results = isolate_poison(first, started, |i| {
+        let results = isolate(&messages(4), first, false, started, |i| {
             resent += 1;
             async move {
                 tokio::time::sleep(Duration::from_secs(6)).await; // slow, but it succeeds
-                ok(i as i64 + 1)
+                (ok(i as i64 + 1), false)
             }
         })
         .await;
@@ -732,8 +678,8 @@ mod tests {
         let first = (1..=3).map(|i| failed(i, Poison, "A")).collect();
         let started = Instant::now();
         tokio::time::advance(ISOLATION_BUDGET * 2).await;
-        let results =
-            isolate_poison(first, started, |_| async { failed(1, Poison, "TooBig") }).await;
+        let too_big = |_| async { (failed(1, Poison, "TooBig"), false) };
+        let results = isolate(&messages(3), first, false, started, too_big).await;
         let classes: Vec<_> = results
             .iter()
             .map(|r| r.outcome.as_ref().unwrap_err().class.as_str())
@@ -765,7 +711,7 @@ mod tests {
     #[tokio::test]
     async fn another_failure_in_the_second_round_concerns_its_record_only() {
         let first = vec![failed(1, Poison, "A"), failed(2, Poison, "B")];
-        let again = vec![failed(1, PublishErrorKind::Fatal, "Denied"), ok(2)];
+        let again = vec![failed(1, Fatal, "Denied"), ok(2)];
         let (classes, resent) = run(first, again).await;
         assert_eq!(classes, ["Denied", "ok"]);
         assert_eq!(resent, 2);

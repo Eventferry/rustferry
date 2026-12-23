@@ -10,9 +10,13 @@ use std::time::Duration;
 
 use eventferry::kafka::{KafkaConfig, KafkaPublisher};
 use eventferry::postgres::{PostgresStore, create_migration_sql};
-use eventferry::{OutboxMessage, PublishErrorKind, PublishableMessage, Publisher, Relay};
+use eventferry::{
+    OutboxMessage, PublishError, PublishErrorKind, PublishableMessage, Publisher, Relay,
+    RetryConfig,
+};
 use kf::TestKafka;
 use rdkafka::mocking::MockCluster;
+use rdkafka::types::RDKafkaRespErr;
 use serde_json::json;
 
 fn message(
@@ -404,4 +408,133 @@ async fn relay_end_to_end() {
 
     let _ = stop.send(());
     running.await.unwrap().unwrap();
+}
+
+/// A fresh outbox table with one event per topic given, each of its own aggregate.
+async fn outbox(db: &pg::TestDb, topics: impl IntoIterator<Item = &str>) -> PostgresStore {
+    let topics: Vec<&str> = topics.into_iter().collect();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        create_migration_sql(&db.table).unwrap(),
+    ))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let insert = format!(
+        "INSERT INTO {} (aggregate_type, aggregate_id, topic, payload) \
+         SELECT 'order', 'order-' || n, topic, to_jsonb(n) \
+         FROM unnest($1::text[]) WITH ORDINALITY AS t (topic, n) ORDER BY n",
+        db.table
+    );
+    sqlx::query(sqlx::AssertSqlSafe(insert))
+        .bind(topics)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    PostgresStore::new(db.pool.clone())
+        .table(&db.table)
+        .unwrap()
+}
+
+/// Completes when no row is pending, processing or failed any more.
+async fn drained(db: &pg::TestDb) {
+    let open = format!(
+        "SELECT count(*) FROM {} WHERE status IN (0, 1, 3)",
+        db.table
+    );
+    while sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(open.clone()))
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+        > 0
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// How many rows there are per topic, status and attempts, in that order.
+async fn tally(db: &pg::TestDb) -> Vec<(String, i16, i32, i64)> {
+    let sql = format!(
+        "SELECT topic, status, attempts, count(*) FROM {} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
+        db.table
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+}
+
+const DONE: i16 = 2;
+const DEAD: i16 = 4;
+
+#[tokio::test]
+async fn a_fenced_relay_stops_and_the_other_one_drains_the_table() {
+    let kafka = TestKafka::start().await;
+    let db = pg::TestDb::start().await;
+    let topic = TestKafka::unique_topic("orders");
+    kafka.create_topic(&topic, 1, &[]).await;
+    let store = outbox(&db, std::iter::repeat_n(topic.as_str(), 3000)).await;
+
+    // As in a rolling deployment with one fixed id: the instance that connects last has it.
+    let connected = async || {
+        let mut config = KafkaConfig::new([kafka.brokers.clone()]);
+        config.transactional_id = Some("order-service-rolling".into());
+        let publisher = KafkaPublisher::new(config);
+        publisher.connect().await.unwrap();
+        Relay::new(store.clone(), publisher)
+    };
+    let (old, new) = (connected().await, connected().await);
+    let both = async { tokio::join!(old.run(), new.run_until(drained(&db))) };
+    let ended = tokio::time::timeout(Duration::from_secs(60), both).await;
+
+    assert_eq!(tally(&db).await, [(topic, DONE, 0, 3000)]);
+    let (old, new) = ended.expect("the fenced relay stops, and the other one drains the table");
+    let fence = old.unwrap_err();
+    let kind = fence.downcast_ref::<PublishError>().map(|e| e.kind);
+    assert_eq!(kind, Some(PublishErrorKind::Fenced), "{fence}");
+    new.unwrap();
+}
+
+#[tokio::test]
+async fn a_bad_topic_harms_no_other_record_of_its_transaction() {
+    const DENIED: &str = "orders.denied";
+    const MISSING: &str = "orders.missing";
+    for bad in [&[DENIED][..], &[MISSING], &[DENIED, MISSING]] {
+        let mock = MockCluster::new(1).unwrap();
+        for topic in ["orders", DENIED, MISSING] {
+            mock.create_topic(topic, 1, 1).unwrap();
+        }
+        mock.topic_error(
+            DENIED,
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED,
+        )
+        .unwrap();
+        mock.topic_error(
+            MISSING,
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART,
+        )
+        .unwrap();
+
+        let db = pg::TestDb::start().await;
+        let healthy = || std::iter::repeat_n("orders", 20);
+        let topics = healthy().chain(bad.iter().copied()).chain(healthy());
+        let store = outbox(&db, topics).await;
+        let mut config =
+            KafkaConfig::new([mock.bootstrap_servers()]).set("message.timeout.ms", "2000");
+        config.transactional_id = Some("order-service-0".into());
+        let relay = Relay::new(store, KafkaPublisher::new(config)).retry(RetryConfig {
+            max_attempts: 3,
+            ..RetryConfig::default()
+        });
+        let run = relay.run_until(drained(&db));
+        let ended = tokio::time::timeout(Duration::from_secs(60), run).await;
+
+        let mut expected = vec![("orders".to_string(), DONE, 0, 40)];
+        for topic in bad {
+            // Not allowed is final; a missing topic may still be created.
+            let attempts = if *topic == DENIED { 1 } else { 3 };
+            expected.push((topic.to_string(), DEAD, attempts, 1));
+        }
+        assert_eq!(tally(&db).await, expected, "{bad:?}");
+        ended.expect("every record comes to an end").unwrap();
+    }
 }

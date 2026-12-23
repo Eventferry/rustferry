@@ -2,7 +2,9 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode as C};
 
 use crate::{PublishError, PublishErrorKind};
 
-/// Maps a librdkafka error code to a shared error kind; the union of both TypeScript classifiers.
+/// Maps a librdkafka error code to a shared error kind; the union of both TypeScript classifiers but
+/// for the sequence errors. `OutOfOrderSequenceNumber` and `UnknownProducerId` are fences there, and
+/// `Retriable` here: they mean that the numbering was lost, not that another producer took over.
 /// `Fatal` itself is not listed: see [`to_publish_error`].
 pub(crate) fn classify(code: C) -> PublishErrorKind {
     use PublishErrorKind::*;
@@ -10,10 +12,8 @@ pub(crate) fn classify(code: C) -> PublishErrorKind {
         C::QueueFull => Backpressure,
         C::ThrottlingQuotaExceeded => Quota,
         C::Fenced
-        | C::OutOfOrderSequenceNumber
         | C::InvalidProducerEpoch
         | C::TransactionCoordinatorFenced
-        | C::UnknownProducerId
         | C::ProducerFenced => Fenced,
         C::Authentication
         | C::SSL
@@ -58,7 +58,7 @@ mod tests {
     use rdkafka::error::{KafkaError, RDKafkaErrorCode as C};
 
     #[test]
-    fn classification_matches_the_ts_drivers() {
+    fn classification_matches_the_ts_drivers_but_for_sequence_errors() {
         let table: &[(crate::PublishErrorKind, &[C])] = &[
             (Backpressure, &[C::QueueFull]),
             (Quota, &[C::ThrottlingQuotaExceeded]),
@@ -66,10 +66,8 @@ mod tests {
                 Fenced,
                 &[
                     C::Fenced,
-                    C::OutOfOrderSequenceNumber,
                     C::InvalidProducerEpoch,
                     C::TransactionCoordinatorFenced,
-                    C::UnknownProducerId,
                     C::ProducerFenced,
                 ],
             ),
@@ -104,6 +102,9 @@ mod tests {
             (
                 Retriable,
                 &[
+                    // The two that TypeScript calls a fence.
+                    C::OutOfOrderSequenceNumber,
+                    C::UnknownProducerId,
                     C::Fatal,
                     C::MessageTimedOut,
                     C::AllBrokersDown,

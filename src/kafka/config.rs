@@ -16,15 +16,17 @@ const ALIASES: &[&[&str]] = &[
 /// With the defaults and a healthy producer, one `publish` takes at most
 ///
 /// * 40 seconds without a transactional id: 20 for the batch (`message.timeout.ms`) and 20 for a
-///   poison record that is sent again alone. More of those start only within the first 10 seconds.
+///   record that is sent again alone, to find out which one was bad. More of those start only within
+///   the first 10 seconds.
 /// * 80 seconds with one: the same two sends, but each is a transaction of up to 40 seconds, because
 ///   its commit and its abort may take `connect_timeout` each.
 ///
-/// Recovery comes on top. Connecting takes up to `connect_timeout`, or twice that with a
-/// transactional id, and can happen twice in one `publish`; the first time it may have to wait as
-/// long again for a connect whose caller gave up. After a fence the batch is sent once more (see
+/// Recovery comes on top. A broken producer is replaced first: connecting takes up to
+/// `connect_timeout`, or twice that with a transactional id, and may have to wait as long again for
+/// a connect whose caller gave up. With a transactional id there is more: after a fence the publisher
+/// may connect again and send the batch once more (see
 /// [`auto_recover_from_fence`](Self::auto_recover_from_fence)), and after a sequence error each
-/// transaction is repeated once, so a batch can go out four times. All of it together is 90 seconds
+/// transaction is repeated once, so a batch can go out four times. All of it together is 60 seconds
 /// without a transactional id and 300 seconds with one.
 ///
 /// A relay tick publishes its batch and then the dead-letter copies, which can double these times.
@@ -45,10 +47,13 @@ pub struct KafkaConfig {
     pub transactional_id: Option<String>,
     /// What to do when another producer with the same `transactional_id` has fenced this one.
     ///
-    /// Off (the default), the publisher stays fenced: every later `publish` returns `Fenced`, so
-    /// this instance dead-letters what it claims until it is restarted. On, it connects again and
-    /// sends the batch once more. That takes the id back and fences the other producer, so two
-    /// running instances that share an id would keep throwing each other out.
+    /// Off (the default), the publisher stays fenced: `publish` returns `Fenced`, and the relay gives
+    /// its rows back and ends with that error. The other instance goes on alone.
+    ///
+    /// On, the publisher connects again and sends the batch once more. That takes the id back and
+    /// fences the other producer, so two running instances that share an id would throw each other
+    /// out; turn it on only if there is never more than one. The relay still ends if the second send
+    /// is fenced as well, or if no new connection comes about.
     pub auto_recover_from_fence: bool,
     /// Limits each of these on its own: reaching a broker, taking over the transactional id, and
     /// committing or aborting a transaction. Defaults to 10 seconds.
@@ -208,9 +213,12 @@ mod tests {
     #[test]
     fn a_fatal_producer_is_judged_by_its_cause() {
         let e = KafkaError::MessageProduction(RDKafkaErrorCode::Fatal);
+        let judged = |cause| to_publish_error(&e, Some(cause));
+        assert_eq!(judged(RDKafkaErrorCode::Fenced).kind, Fenced);
+        let lost = judged(RDKafkaErrorCode::OutOfOrderSequenceNumber);
         assert_eq!(
-            to_publish_error(&e, Some(RDKafkaErrorCode::OutOfOrderSequenceNumber)).kind,
-            Fenced
+            (lost.kind, lost.class.as_str()),
+            (Retriable, "OutOfOrderSequenceNumber")
         );
         assert_eq!(to_publish_error(&e, None).kind, Retriable); // the record is not at fault
         let too_large = KafkaError::MessageProduction(RDKafkaErrorCode::MessageSizeTooLarge);

@@ -16,7 +16,7 @@ use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
 
-use PublishErrorKind::{Fatal, Fenced, Poison, Retriable};
+use PublishErrorKind::{Backpressure, Fatal, Fenced, Poison, Retriable};
 
 fn message(id: i64, topic: &str, value: &[u8]) -> PublishableMessage {
     PublishableMessage {
@@ -480,11 +480,134 @@ async fn a_forgotten_producer_id_repeats_the_transaction_once() {
         RDKafkaApiKey::Produce,
         &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_UNKNOWN_PRODUCER_ID; 3],
     );
+    // The numbering is lost, but nobody took the id over: this is no fence.
     let results = publisher.publish(&batch(1)).await.unwrap();
-    assert_eq!(kinds(&results), [Some(Fenced)], "{results:?}");
+    assert_eq!(kinds(&results), [Some(Retriable)], "{results:?}");
 
     let results = publisher.publish(&batch(1)).await.unwrap();
     assert_eq!(kinds(&results), [None], "{results:?}");
+}
+
+#[tokio::test]
+async fn a_lost_sequence_costs_the_producer_but_is_no_fence() {
+    let mock = mock();
+    // The recovery after a fence stays off: a new producer must come without it.
+    let publisher = connected(mock_config(&mock)).await;
+
+    // librdkafka calls this one fatal, because no earlier request explains the gap.
+    mock.request_errors(
+        RDKafkaApiKey::Produce,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_OUT_OF_ORDER_SEQUENCE_NUMBER; 2],
+    );
+    for expected in [Some(Retriable), Some(Retriable), None] {
+        let results = publisher.publish(&batch(2)).await.unwrap();
+        assert_eq!(kinds(&results), [expected; 2], "{results:?}");
+    }
+}
+
+/// A mock with the topics `orders` and `payments`. The metadata of `payments` carries `error`.
+fn mock_with_bad_payments(error: RDKafkaRespErr) -> Mock {
+    let mock = mock();
+    mock.create_topic("payments", 1, 1).unwrap();
+    mock.topic_error("payments", error).unwrap();
+    mock
+}
+
+fn batch_for(topics: &[&str]) -> Vec<PublishableMessage> {
+    let ids = 1..;
+    ids.zip(topics)
+        .map(|(id, t)| message(id, t, b"v"))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_unauthorized_topic_fails_only_its_own_records() {
+    let mock = mock_with_bad_payments(RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED);
+    let publisher = connected(mock_config(&mock)).await;
+    let batch = batch_for(&["orders", "payments", "orders", "payments"]);
+
+    let results = publisher.publish(&batch).await.unwrap();
+    assert_eq!(
+        kinds(&results),
+        [None, Some(Fatal), None, Some(Fatal)],
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_topic_fails_only_its_own_records() {
+    let mock = mock_with_bad_payments(RDKafkaRespErr::RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART);
+    let config = mock_config(&mock).set("message.timeout.ms", "2000");
+    let publisher = connected(config).await;
+    let batch = batch_for(&["orders", "payments", "orders", "payments", "payments"]);
+
+    let started = Instant::now();
+    let results = publisher.publish(&batch).await.unwrap();
+    let took = started.elapsed();
+
+    let (bad, spared) = (Some(Retriable), Some(Backpressure));
+    assert_eq!(
+        kinds(&results),
+        [spared, bad, spared, bad, bad],
+        "{results:?}"
+    );
+    let error = results[0].outcome.as_ref().unwrap_err();
+    assert_eq!(error.class, "TransactionAborted");
+    assert!(error.message.contains("payments"), "{error}");
+    // One delivery timeout for the topic, not one for each of its records.
+    assert!(took < Duration::from_secs(4), "publish took {took:?}");
+
+    let results = publisher.publish(&batch_for(&["orders"; 2])).await.unwrap();
+    assert_eq!(kinds(&results), [None; 2], "{results:?}");
+}
+
+#[tokio::test]
+async fn an_unauthorized_and_a_missing_topic_spare_the_rest_of_the_batch() {
+    let mock = mock_with_bad_payments(RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED);
+    mock.create_topic("refunds", 1, 1).unwrap();
+    mock.topic_error(
+        "refunds",
+        RDKafkaRespErr::RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART,
+    )
+    .unwrap();
+    let config = mock_config(&mock).set("message.timeout.ms", "2000");
+    let publisher = connected(config).await;
+
+    // The unauthorized topic sends every record alone, and the missing one ends that round.
+    let batch = batch_for(&[
+        "orders", "payments", "orders", "refunds", "refunds", "orders",
+    ]);
+    let results = publisher.publish(&batch).await.unwrap();
+    assert_eq!(
+        kinds(&results),
+        [
+            None,
+            Some(Fatal),
+            None,
+            Some(Retriable),
+            Some(Retriable),
+            Some(Backpressure)
+        ],
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failure_that_names_no_message_is_shared_by_all() {
+    let mock = mock();
+    mock.create_topic("payments", 1, 1).unwrap();
+    let publisher = connected(mock_config(&mock)).await;
+
+    mock.request_errors(
+        RDKafkaApiKey::AddPartitionsToTxn,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING],
+    );
+    let batch = batch_for(&["orders", "payments"]);
+    let results = publisher.publish(&batch).await.unwrap();
+    assert_eq!(kinds(&results), [Some(Retriable); 2], "{results:?}");
+
+    let results = publisher.publish(&batch).await.unwrap();
+    assert_eq!(kinds(&results), [None; 2], "{results:?}");
 }
 
 #[tokio::test]
@@ -492,10 +615,11 @@ async fn a_refused_partition_fails_the_batch_with_its_cause() {
     let mock = mock();
     let publisher = connected(mock_config(&mock)).await;
 
-    // No message is sent at all here: librdkafka purges them, and a purge names no cause.
+    // No message is sent at all here: librdkafka purges them, and a purge names no cause. The batch
+    // takes the first error, and each record sent alone takes one more.
     mock.request_errors(
         RDKafkaApiKey::AddPartitionsToTxn,
-        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED],
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED; 3],
     );
     let results = publisher.publish(&batch(2)).await.unwrap();
     assert_eq!(kinds(&results), [Some(Fatal); 2], "{results:?}");
@@ -505,22 +629,24 @@ async fn a_refused_partition_fails_the_batch_with_its_cause() {
 }
 
 #[tokio::test]
-async fn a_fatal_error_replaces_a_producer_without_transactions() {
-    for auto_recover in [false, true] {
-        let mock = mock();
-        let mut config = KafkaConfig::new([mock.bootstrap_servers()]);
-        config.auto_recover_from_fence = auto_recover;
-        let publisher = connected(config).await;
+async fn a_producer_without_transactions_is_never_fenced() {
+    // The first error is fatal and costs the producer, the second is what a fenced one gets.
+    for error in [
+        RDKafkaRespErr::RD_KAFKA_RESP_ERR_OUT_OF_ORDER_SEQUENCE_NUMBER,
+        RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_PRODUCER_EPOCH,
+    ] {
+        for auto_recover in [false, true] {
+            let mock = mock();
+            let mut config = KafkaConfig::new([mock.bootstrap_servers()]);
+            config.auto_recover_from_fence = auto_recover;
+            let publisher = connected(config).await;
 
-        mock.request_errors(
-            RDKafkaApiKey::Produce,
-            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_OUT_OF_ORDER_SEQUENCE_NUMBER],
-        );
-        let results = publisher.publish(&batch(1)).await.unwrap();
-        let expected = if auto_recover { None } else { Some(Fenced) };
-        assert_eq!(kinds(&results), [expected], "{results:?}");
+            mock.request_errors(RDKafkaApiKey::Produce, &[error]);
+            let results = publisher.publish(&batch(100)).await.unwrap();
+            assert_eq!(kinds(&results), [Some(Retriable); 100], "{results:?}");
 
-        let results = publisher.publish(&batch(1)).await.unwrap();
-        assert_eq!(kinds(&results), [None], "{results:?}");
+            let results = publisher.publish(&batch(100)).await.unwrap();
+            assert_eq!(kinds(&results), [None; 100], "{results:?}");
+        }
     }
 }

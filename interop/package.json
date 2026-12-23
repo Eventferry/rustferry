@@ -1,0 +1,28 @@
+{
+  "name": "eventferry-interop",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Runs the eventferry Rust crate and the published @eventferry/* npm packages side by side on one Postgres table and Kafka topics",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@eventferry/core": "3.4.3",
+    "@eventferry/kafka": "3.5.5",
+    "@eventferry/postgres": "3.3.7"
+  },
+  "devDependencies": {
+    "@testcontainers/postgresql": "^10.0.0",
+    "@testcontainers/redpanda": "^10.0.0",
+    "@types/node": "^22.10.2",
+    "@types/pg": "^8.23.1",
+    "kafkajs": "^2.2.4",
+    "pg": "^8.23.1",
+    "testcontainers": "^10.0.0",
+    "typescript": "^5.7.2",
+    "vitest": "^4.1.12"
+  }
+}

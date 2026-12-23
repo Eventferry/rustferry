@@ -1,0 +1,109 @@
+# Publishes the version in Cargo.toml to crates.io, then tags it. Run it by hand from `main`.
+#
+# The first release (0.1.0) is published by hand with `cargo publish`, because crates.io needs
+# an API token for a crate that does not exist yet. After that, set up Trusted Publishing for
+# this repository and workflow on crates.io; this workflow then publishes without any secret.
+#
+# Version 0.1.0 is published by hand and tagged by hand, so this workflow never tags it (a run
+# for 0.1.0 stops at `cargo publish`, because the version exists). Tag the published commit:
+#   git tag v0.1.0 <commit-that-was-published>
+#   git push origin v0.1.0
+#
+# If `publish` went through and `tag` failed, use "Re-run failed jobs" on that run: it runs only
+# `tag`, on the same commit. A new run would stop at `publish`, because the version exists.
+#
+# Three jobs, each with only the permissions it needs: the one that runs the code of every
+# dependency (tests, dry run) can neither publish nor write to the repository.
+#
+# There is no `environment` yet: the repository is private on the free plan, where it does not
+# exist. Once the repository is public, put `environment: release`, limited to `main`, on the
+# `publish` job and into the Trusted Publisher settings on crates.io. Without it, anyone who can
+# push a branch could publish from it.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+# One release at a time; a second run waits instead of racing the first.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-tags: true # the check below reads the tags; a private repository cannot be listed without credentials
+
+      - name: Read the version from Cargo.toml
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "eventferry") | .version')
+          [ -n "$version" ] || { echo "::error::could not read the version of eventferry"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Stop if the tag exists already
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if git rev-parse --quiet --verify "refs/tags/v$VERSION" > /dev/null; then
+            echo "::error::the tag v$VERSION exists already; raise the version in Cargo.toml first"
+            exit 1
+          fi
+
+      # Docker is preinstalled on GitHub-hosted ubuntu runners.
+      - run: cargo test --locked --all-features
+      - run: cargo publish --dry-run --locked --all-features
+
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # trade the OIDC token for a short-lived crates.io token
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+
+      # `verify` has just built this commit, and nothing may be compiled while the token exists.
+      - run: cargo publish --locked --no-verify --all-features
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  tag:
+    needs: [verify, publish]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # push the tag
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Only after the publish succeeded, so a failed publish never leaves a tag behind.
+      - name: Tag the published commit
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          git tag "v$VERSION" "$GITHUB_SHA"
+          git push origin "v$VERSION"

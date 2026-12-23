@@ -1,0 +1,49 @@
+[package]
+name = "eventferry"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+description = "Transactional outbox for Postgres and Kafka, wire-compatible with the eventferry npm packages."
+repository = "https://github.com/Eventferry/rustferry"
+readme = "README.md"
+keywords = ["outbox", "kafka", "postgres", "events"]
+categories = ["database", "asynchronous"]
+include = ["/src/**", "/examples/orders.rs", "/README.md", "/CHANGELOG.md", "/LICENSE", "!._*"]
+
+[features]
+default = []
+postgres = ["dep:sqlx"]
+kafka = ["dep:rdkafka"]
+kafka-ssl = ["kafka", "rdkafka/ssl"]
+kafka-ssl-vendored = ["kafka", "rdkafka/ssl-vendored"]
+kafka-zstd = ["kafka", "rdkafka/zstd"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+fastrand = "2"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+ryu-js = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tracing = "0.1"
+rdkafka = { version = "0.40", optional = true }
+sqlx = { version = "0.9", optional = true, default-features = false, features = ["runtime-tokio", "postgres", "chrono"] }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+testcontainers-modules = { version = "0.16", features = ["postgres", "kafka"] }
+tokio = { version = "1", features = ["full", "test-util"] }
+tracing-subscriber = "0.3"
+
+[[example]]
+name = "orders"
+required-features = ["postgres", "kafka"]
+
+[[example]]
+name = "interop"
+required-features = ["postgres", "kafka"]
+
+[package.metadata.docs.rs]
+features = ["postgres", "kafka"]

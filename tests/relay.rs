@@ -9,8 +9,8 @@ use tokio::sync::{Notify, oneshot};
 
 use common::{MemoryStore, ScriptedPublisher, assert_due_in, err, ok, record};
 use eventferry::{
-    BackoffStrategy, BoxError, OutboxRecord, PublishError, PublishErrorKind::*, Relay, RelayHooks,
-    RetryConfig, Serializer, WakeSource,
+    BackoffStrategy, BoxError, OutboxRecord, PublishError, PublishErrorKind::*, PublishResult,
+    PublishableMessage, Publisher, Relay, RelayHooks, RetryConfig, Serializer, WakeSource,
 };
 
 fn retry() -> RetryConfig {
@@ -238,7 +238,7 @@ impl Events {
     fn push(&self, event: String) {
         self.0.lock().unwrap().push(event);
     }
-    fn take(&self) -> Vec<String> {
+    fn all(&self) -> Vec<String> {
         self.0.lock().unwrap().clone()
     }
 }
@@ -274,7 +274,7 @@ async fn hooks_report_every_outcome() {
         .await
         .unwrap();
     assert_eq!(
-        events.take(),
+        events.all(),
         [
             "claimed:3",
             "published:1",
@@ -301,7 +301,7 @@ struct Running {
     handle: tokio::task::JoinHandle<Result<(), BoxError>>,
 }
 
-fn spawn(relay: Relay<MemoryStore, ScriptedPublisher>) -> Running {
+fn spawn<P: Publisher + 'static>(relay: Relay<MemoryStore, P>) -> Running {
     let (stop, stopped) = oneshot::channel::<()>();
     let handle = tokio::spawn(relay.run_until(async {
         let _ = stopped.await;
@@ -356,7 +356,7 @@ async fn store_error_is_reported_and_the_loop_continues() {
     let running = spawn(relay(&store, &publisher).hooks(events.clone()));
     tokio::time::sleep(SECOND).await;
     running.stop().await.unwrap();
-    assert_eq!(events.take(), ["error", "claimed:1", "published:1"]);
+    assert_eq!(events.all(), ["error", "claimed:1", "published:1"]);
     assert_eq!(*store.done.lock().unwrap(), [1]);
 }
 
@@ -432,4 +432,137 @@ async fn shutdown_is_noticed_between_non_empty_ticks() {
     running.stop().await.unwrap();
     let done = store.done.lock().unwrap().len();
     assert!((1..1000).contains(&done), "done {done}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_that_keeps_failing_does_not_spin() {
+    let store = MemoryStore::with_failing_claims(Duration::from_millis(1));
+    let publisher = ScriptedPublisher::new(vec![]);
+    let running = spawn(Relay::new(store.clone(), publisher));
+    tokio::time::sleep(SECOND).await;
+    running.stop().await.unwrap();
+    // One claim at once, then one per poll interval of 200 ms.
+    let claims = store.claims.load(SeqCst);
+    assert!((4..=6).contains(&claims), "claims {claims}");
+}
+
+/// Logs when it starts and when it is dropped; it then stays pending or returns, per `stays`.
+struct Traced {
+    log: Events,
+    stays: bool,
+}
+
+struct DropLog(Events);
+
+impl Drop for DropLog {
+    fn drop(&mut self) {
+        self.0.push("wake:dropped".into());
+    }
+}
+
+impl WakeSource for Traced {
+    async fn run(self, _: Arc<Notify>) {
+        let _dropped = DropLog(self.log.clone());
+        self.log.push("wake:started".into());
+        if self.stays {
+            pending::<()>().await;
+        }
+    }
+}
+
+/// Logs `disconnect`, after a pause so that `connect` really yields.
+struct Probe {
+    inner: ScriptedPublisher,
+    log: Events,
+}
+
+impl Publisher for Probe {
+    async fn connect(&self) -> Result<(), BoxError> {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        self.inner.connect().await
+    }
+
+    async fn publish(
+        &self,
+        messages: &[PublishableMessage],
+    ) -> Result<Vec<PublishResult>, BoxError> {
+        self.inner.publish(messages).await
+    }
+
+    async fn disconnect(&self) -> Result<(), BoxError> {
+        self.log.push("disconnect".into());
+        self.inner.disconnect().await
+    }
+}
+
+fn probed(inner: ScriptedPublisher, log: &Events) -> Probe {
+    Probe {
+        inner,
+        log: log.clone(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborting_run_drops_the_wake_source() {
+    let log = Events::default();
+    let source = Traced {
+        log: log.clone(),
+        stays: true,
+    };
+    let relay =
+        Relay::new(MemoryStore::new(vec![]), ScriptedPublisher::new(vec![])).wake_source(source);
+    let handle = tokio::spawn(relay.run());
+    tokio::time::sleep(SECOND).await;
+    assert_eq!(log.all(), ["wake:started"]);
+
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(log.all(), ["wake:started", "wake:dropped"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wake_source_stops_before_the_publisher_disconnects() {
+    let log = Events::default();
+    let source = Traced {
+        log: log.clone(),
+        stays: true,
+    };
+    let publisher = probed(ScriptedPublisher::new(vec![]), &log);
+    let running = spawn(Relay::new(MemoryStore::new(vec![]), publisher).wake_source(source));
+    tokio::time::sleep(SECOND).await;
+    running.stop().await.unwrap();
+    assert_eq!(log.all(), ["wake:started", "wake:dropped", "disconnect"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wake_source_is_not_started_after_a_failed_connect() {
+    let log = Events::default();
+    let source = Traced {
+        log: log.clone(),
+        stays: true,
+    };
+    let publisher = probed(ScriptedPublisher::failing_connect(), &log);
+    let relay = Relay::new(MemoryStore::new(vec![]), publisher).wake_source(source);
+    assert!(relay.run_until(pending()).await.is_err());
+    tokio::time::sleep(SECOND).await;
+    assert!(log.all().is_empty(), "{:?}", log.all());
+}
+
+#[tokio::test(start_paused = true)]
+async fn polling_continues_after_the_wake_source_returned() {
+    let log = Events::default();
+    let source = Traced {
+        log: log.clone(),
+        stays: false,
+    };
+    let (store, publisher) = fakes(vec![], vec![]);
+    let running = spawn(relay(&store, &publisher).wake_source(source));
+    tokio::time::sleep(SECOND).await;
+    assert_eq!(log.all(), ["wake:started", "wake:dropped"]);
+
+    store.push(record(1, 0));
+    tokio::time::sleep(SECOND).await;
+    assert_eq!(*store.done.lock().unwrap(), [1]);
+    running.stop().await.unwrap();
 }

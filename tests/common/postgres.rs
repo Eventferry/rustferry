@@ -34,7 +34,8 @@ impl TestDb {
             .expect("mapped port");
         let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
         let pool = PgPoolOptions::new()
-            .max_connections(4)
+            .max_connections(10)
+            .min_connections(8)
             .connect(&url)
             .await
             .expect("connect to the test database");
@@ -58,6 +59,8 @@ async fn shared_container() -> Arc<Container> {
     // The module default is Postgres 11, which has no gen_random_uuid().
     let container = Postgres::default()
         .with_tag("16-alpine")
+        // Every test's pool keeps 8 connections open; the default 100 is nearly used up by a dozen tests.
+        .with_cmd(["-c", "max_connections=400"])
         .start()
         .await
         .expect("start postgres");

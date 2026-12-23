@@ -23,7 +23,7 @@ const POISON_TOPIC: &str = "orders.poison";
 const HOUR: Duration = Duration::from_secs(3600);
 
 /// The store surface the kit drives: the core contract plus retention.
-pub trait ConformanceStore: OutboxStore + Clone + 'static {
+pub trait ConformanceStore: OutboxStore + 'static {
     fn purge_done(
         &self,
         older_than: Duration,

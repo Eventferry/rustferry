@@ -339,6 +339,19 @@ async fn requeue_clears_the_claim_and_keeps_attempts() {
 }
 
 #[tokio::test]
+async fn requeue_with_a_future_retry_time_is_not_claimable() {
+    let (db, store) = setup().await;
+    enqueue_all(&db, &store, vec![event("o-1", 1)]).await;
+    let id = store.claim_batch(10).await.unwrap()[0].id;
+
+    store
+        .requeue(id, Utc::now() + TimeDelta::hours(1))
+        .await
+        .unwrap();
+    assert!(store.claim_batch(10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn fifty_concurrent_claims_on_one_aggregate_return_one_row() {
     let (db, store) = setup().await;
     // Repeated on fresh aggregates: one round alone rarely overlaps the claims.

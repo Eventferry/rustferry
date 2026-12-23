@@ -95,6 +95,14 @@ impl MemoryStore {
         Self::build(records, |s| *s.failing_claims.get_mut() = 1)
     }
 
+    /// Every claim takes `delay`, then fails.
+    pub fn with_failing_claims(delay: StdDuration) -> Self {
+        Self::build(vec![], |s| {
+            *s.failing_claims.get_mut() = usize::MAX;
+            s.claim_delay = delay;
+        })
+    }
+
     pub fn with_claim_delay(records: Vec<OutboxRecord>, delay: StdDuration) -> Self {
         Self::build(records, |s| s.claim_delay = delay)
     }
@@ -119,6 +127,7 @@ impl eventferry::OutboxStore for MemoryStore {
         let failing = self.failing_claims.load(Ordering::SeqCst);
         if failing > 0 {
             self.failing_claims.store(failing - 1, Ordering::SeqCst);
+            tokio::time::sleep(self.claim_delay).await;
             return Err("claim down".into());
         }
         let batch = {

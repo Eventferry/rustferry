@@ -1,13 +1,21 @@
 use std::collections::HashMap;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use futures_util::FutureExt;
+use tokio::sync::Notify;
+use tokio::task::JoinSet;
 
 use crate::backoff::{RetryConfig, retry_delay};
 use crate::json::JsonSerializer;
 use crate::message::{build_publishable, dlq_message};
-use crate::traits::{OutboxStore, Publisher, RelayHooks, Serializer};
+use crate::traits::{OutboxStore, Publisher, RelayHooks, Serializer, WakeSource};
 use crate::types::{BoxError, OutboxRecord, PublishError, PublishErrorKind, PublishResult};
+
+/// A [`WakeSource`] with its type erased, ready to be spawned.
+type WakeStarter = Box<dyn FnOnce(Arc<Notify>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
 struct NoHooks;
 impl RelayHooks for NoHooks {}
@@ -22,6 +30,9 @@ pub struct Relay<S, P, Z = JsonSerializer> {
     retry: RetryConfig,
     dlq_topic: Option<String>,
     hooks: Box<dyn RelayHooks>,
+    wake: Arc<Notify>,
+    // Behind a mutex only so that `Relay` stays `Sync`; taken once when the loop starts.
+    wake_source: Mutex<Option<WakeStarter>>,
 }
 
 impl<S: OutboxStore, P: Publisher> Relay<S, P> {
@@ -35,6 +46,8 @@ impl<S: OutboxStore, P: Publisher> Relay<S, P> {
             retry: RetryConfig::default(),
             dlq_topic: None,
             hooks: Box::new(NoHooks),
+            wake: Arc::new(Notify::new()),
+            wake_source: Mutex::new(None),
         }
     }
 }
@@ -80,7 +93,62 @@ impl<S: OutboxStore, P: Publisher, Z: Serializer> Relay<S, P, Z> {
             retry: self.retry,
             dlq_topic: self.dlq_topic,
             hooks: self.hooks,
+            wake: self.wake,
+            wake_source: self.wake_source,
         }
+    }
+
+    /// Lets `source` cut the idle wait short when new work arrives.
+    pub fn wake_source(self, source: impl WakeSource) -> Self {
+        let start: WakeStarter = Box::new(move |wake| Box::pin(source.run(wake)));
+        *self.wake_source.lock().unwrap() = Some(start);
+        self
+    }
+
+    /// Runs until the returned future is dropped.
+    ///
+    /// Dropping it can interrupt a batch half way; the rows of that batch are then reclaimed
+    /// after the claim timeout and sent again. Use [`run_until`](Self::run_until) to stop cleanly.
+    pub async fn run(self) -> Result<(), BoxError> {
+        self.run_until(std::future::pending()).await
+    }
+
+    /// Runs until `shutdown` completes: the running tick finishes, the wake source stops and
+    /// the publisher disconnects. A failing tick is reported to the hooks and does not end the loop.
+    pub async fn run_until(
+        self,
+        shutdown: impl Future<Output = ()> + Send,
+    ) -> Result<(), BoxError> {
+        self.publisher.connect().await?;
+        // The set aborts the wake task when it is dropped, so dropping this future stops it too.
+        let mut wake_task = JoinSet::new();
+        let starter = self.wake_source.lock().unwrap().take();
+        if let Some(start) = starter {
+            wake_task.spawn(start(self.wake.clone()));
+        }
+
+        let mut shutdown = pin!(shutdown);
+        // `tick` is never cancelled; only the idle wait below is.
+        while (&mut shutdown).now_or_never().is_none() {
+            let idle = match self.tick().await {
+                Ok(claimed) => claimed == 0,
+                Err(e) => {
+                    tracing::error!(error = %e, "relay tick failed");
+                    self.hooks.on_error(&e);
+                    true
+                }
+            };
+            if idle {
+                tokio::select! {
+                    () = &mut shutdown => break,
+                    () = self.wake.notified() => {}
+                    () = tokio::time::sleep(self.poll_interval) => {}
+                }
+            }
+        }
+
+        wake_task.shutdown().await;
+        self.publisher.disconnect().await
     }
 
     /// Runs one claim, publish and acknowledge cycle; returns the rows claimed.

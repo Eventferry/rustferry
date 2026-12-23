@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
+use tokio::sync::Notify;
 
 use crate::types::{BoxError, OutboxRecord, PublishError, PublishResult, PublishableMessage};
 
@@ -13,7 +16,8 @@ pub trait Serializer: Send + Sync {
 
 /// Storage side of the outbox: claims rows and records how publishing went.
 pub trait OutboxStore: Send + Sync {
-    /// Claims up to `limit` due rows, marking them `processing`.
+    /// Claims up to `limit` due rows, marking them `processing`. It must return at most one
+    /// row per aggregate, the oldest unfinished one, or the order inside an aggregate breaks.
     fn claim_batch(
         &self,
         limit: u32,
@@ -38,12 +42,19 @@ pub trait OutboxStore: Send + Sync {
 /// Broker side of the outbox.
 pub trait Publisher: Send + Sync {
     fn connect(&self) -> impl Future<Output = Result<(), BoxError>> + Send;
-    /// Sends the messages and reports one result per message.
+    /// Sends the messages and reports one result per message. A message without a result
+    /// is neither acknowledged nor retried: its row stays `processing` until the claim timeout.
     fn publish(
         &self,
         messages: &[PublishableMessage],
     ) -> impl Future<Output = Result<Vec<PublishResult>, BoxError>> + Send;
     fn disconnect(&self) -> impl Future<Output = Result<(), BoxError>> + Send;
+}
+
+/// Tells the relay that new work may exist, so it need not wait out the poll interval.
+pub trait WakeSource: Send + 'static {
+    /// Calls `wake.notify_one()` when new work may exist. Runs until the relay drops it.
+    fn run(self, wake: Arc<Notify>) -> impl Future<Output = ()> + Send;
 }
 
 /// Synchronous observers of the relay; every method does nothing by default.

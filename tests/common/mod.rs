@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, Utc};
 use eventferry::{
@@ -53,7 +55,7 @@ pub fn assert_due_in(at: DateTime<Utc>, ms: i64) {
     assert!(skew.abs() <= 50, "due {skew} ms away from now + {ms} ms");
 }
 
-/// Hands out its records on the first claim, then nothing. Records every ack call.
+/// Hands out its records `limit` at a time. Records every ack call.
 /// Clones share state, so a test keeps a handle after moving one into the relay.
 #[derive(Clone)]
 pub struct MemoryStore(Arc<StoreState>);
@@ -68,6 +70,11 @@ impl Deref for MemoryStore {
 #[derive(Default)]
 pub struct StoreState {
     queue: Mutex<Vec<OutboxRecord>>,
+    pub claims: AtomicUsize,
+    /// How many of the first claims fail.
+    pub failing_claims: AtomicUsize,
+    /// Each claim takes its rows, then waits this long before returning them.
+    pub claim_delay: StdDuration,
     pub done: Mutex<Vec<i64>>,
     pub failed: Mutex<Vec<(i64, DateTime<Utc>)>>,
     pub dead: Mutex<Vec<i64>>,
@@ -77,25 +84,50 @@ pub struct StoreState {
 
 impl MemoryStore {
     pub fn new(records: Vec<OutboxRecord>) -> Self {
-        Self::build(records, false)
+        Self::build(records, |_| {})
     }
 
     pub fn with_failing_mark_failed(records: Vec<OutboxRecord>) -> Self {
-        Self::build(records, true)
+        Self::build(records, |s| s.fail_mark_failed = true)
     }
 
-    fn build(records: Vec<OutboxRecord>, fail_mark_failed: bool) -> Self {
-        Self(Arc::new(StoreState {
+    pub fn with_failing_first_claim(records: Vec<OutboxRecord>) -> Self {
+        Self::build(records, |s| *s.failing_claims.get_mut() = 1)
+    }
+
+    pub fn with_claim_delay(records: Vec<OutboxRecord>, delay: StdDuration) -> Self {
+        Self::build(records, |s| s.claim_delay = delay)
+    }
+
+    pub fn push(&self, record: OutboxRecord) {
+        self.queue.lock().unwrap().push(record);
+    }
+
+    fn build(records: Vec<OutboxRecord>, configure: impl FnOnce(&mut StoreState)) -> Self {
+        let mut state = StoreState {
             queue: Mutex::new(records),
-            fail_mark_failed,
             ..StoreState::default()
-        }))
+        };
+        configure(&mut state);
+        Self(Arc::new(state))
     }
 }
 
 impl eventferry::OutboxStore for MemoryStore {
-    async fn claim_batch(&self, _limit: u32) -> Result<Vec<OutboxRecord>, BoxError> {
-        Ok(std::mem::take(&mut *self.queue.lock().unwrap()))
+    async fn claim_batch(&self, limit: u32) -> Result<Vec<OutboxRecord>, BoxError> {
+        self.claims.fetch_add(1, Ordering::SeqCst);
+        let failing = self.failing_claims.load(Ordering::SeqCst);
+        if failing > 0 {
+            self.failing_claims.store(failing - 1, Ordering::SeqCst);
+            return Err("claim down".into());
+        }
+        let batch = {
+            let mut queue = self.queue.lock().unwrap();
+            let n = queue.len().min(limit as usize);
+            queue.drain(..n).collect()
+        };
+        tokio::time::sleep(self.claim_delay).await;
+        Ok(batch)
     }
 
     async fn mark_done(&self, ids: &[i64]) -> Result<(), BoxError> {
@@ -138,19 +170,55 @@ impl Deref for ScriptedPublisher {
 pub struct PublisherState {
     script: Mutex<std::collections::VecDeque<Result<Vec<PublishResult>, String>>>,
     pub sent: Mutex<Vec<Vec<PublishableMessage>>>,
+    pub connects: AtomicUsize,
+    pub disconnects: AtomicUsize,
+    fail_connect: bool,
+    fail_disconnect: bool,
+    /// Every `publish` waits this long before answering.
+    delay: StdDuration,
 }
 
 impl ScriptedPublisher {
     pub fn new(script: Vec<Result<Vec<PublishResult>, String>>) -> Self {
-        Self(Arc::new(PublisherState {
+        Self::build(script, |_| {})
+    }
+
+    pub fn failing_connect() -> Self {
+        Self::build(vec![], |s| s.fail_connect = true)
+    }
+
+    pub fn failing_disconnect() -> Self {
+        Self::build(vec![], |s| s.fail_disconnect = true)
+    }
+
+    pub fn with_delay(delay: StdDuration) -> Self {
+        Self::build(vec![], |s| s.delay = delay)
+    }
+
+    fn build(
+        script: Vec<Result<Vec<PublishResult>, String>>,
+        configure: impl FnOnce(&mut PublisherState),
+    ) -> Self {
+        let mut state = PublisherState {
             script: Mutex::new(script.into()),
             sent: Mutex::default(),
-        }))
+            connects: AtomicUsize::default(),
+            disconnects: AtomicUsize::default(),
+            fail_connect: false,
+            fail_disconnect: false,
+            delay: StdDuration::ZERO,
+        };
+        configure(&mut state);
+        Self(Arc::new(state))
     }
 }
 
 impl eventferry::Publisher for ScriptedPublisher {
     async fn connect(&self) -> Result<(), BoxError> {
+        self.connects.fetch_add(1, Ordering::SeqCst);
+        if self.fail_connect {
+            return Err("connect down".into());
+        }
         Ok(())
     }
 
@@ -159,6 +227,7 @@ impl eventferry::Publisher for ScriptedPublisher {
         messages: &[PublishableMessage],
     ) -> Result<Vec<PublishResult>, BoxError> {
         self.sent.lock().unwrap().push(messages.to_vec());
+        tokio::time::sleep(self.delay).await;
         match self.script.lock().unwrap().pop_front() {
             Some(reply) => reply.map_err(Into::into),
             None => Ok(messages.iter().map(|m| ok(m.record_id)).collect()),
@@ -166,6 +235,10 @@ impl eventferry::Publisher for ScriptedPublisher {
     }
 
     async fn disconnect(&self) -> Result<(), BoxError> {
+        self.disconnects.fetch_add(1, Ordering::SeqCst);
+        if self.fail_disconnect {
+            return Err("disconnect down".into());
+        }
         Ok(())
     }
 }

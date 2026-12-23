@@ -15,7 +15,7 @@ pub use backoff::{BackoffStrategy, RetryConfig, compute_backoff, retry_delay};
 pub use json::JsonSerializer;
 pub use message::build_publishable;
 pub use relay::Relay;
-pub use traits::{OutboxStore, Publisher, RelayHooks, Serializer};
+pub use traits::{OutboxStore, Publisher, RelayHooks, Serializer, WakeSource};
 pub use types::{
     BoxError, OutboxMessage, OutboxRecord, OutboxStatus, PublishError, PublishErrorKind,
     PublishResult, PublishableMessage,

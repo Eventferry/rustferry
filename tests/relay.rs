@@ -1,10 +1,16 @@
 mod common;
 
+use std::future::pending;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tokio::sync::{Notify, oneshot};
 
 use common::{MemoryStore, ScriptedPublisher, assert_due_in, err, ok, record};
 use eventferry::{
-    BackoffStrategy, BoxError, OutboxRecord, PublishErrorKind::*, Relay, RetryConfig, Serializer,
+    BackoffStrategy, BoxError, OutboxRecord, PublishError, PublishErrorKind::*, Relay, RelayHooks,
+    RetryConfig, Serializer, WakeSource,
 };
 
 fn retry() -> RetryConfig {
@@ -186,6 +192,8 @@ fn relay_and_its_tick_future_are_send() {
     let r = relay(&store, &publisher);
     assert_send_sync(&r);
     assert_send(&r.tick());
+    assert_send(&relay(&store, &publisher).run_until(async {}));
+    assert_send(&relay(&store, &publisher).run());
 }
 
 #[tokio::test]
@@ -207,4 +215,221 @@ async fn dead_letter_copies_go_out_in_one_call() {
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].0, 2);
     assert_due_in(failed[0].1, 30_000);
+}
+
+#[tokio::test]
+async fn batch_publish_error_acknowledges_nothing() {
+    let (store, publisher) = fakes(
+        vec![record(1, 0), record(2, 0)],
+        vec![Err("broker down".to_string())],
+    );
+    let r = relay(&store, &publisher);
+    assert!(r.tick().await.is_err());
+    assert!(store.done.lock().unwrap().is_empty());
+    assert!(store.failed.lock().unwrap().is_empty());
+    assert!(store.dead.lock().unwrap().is_empty());
+    assert!(store.requeued.lock().unwrap().is_empty());
+}
+
+#[derive(Clone, Default)]
+struct Events(Arc<Mutex<Vec<String>>>);
+
+impl Events {
+    fn push(&self, event: String) {
+        self.0.lock().unwrap().push(event);
+    }
+    fn take(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl RelayHooks for Events {
+    fn on_batch_claimed(&self, count: usize) {
+        self.push(format!("claimed:{count}"));
+    }
+    fn on_published(&self, record: &OutboxRecord) {
+        self.push(format!("published:{}", record.id));
+    }
+    fn on_failed(&self, record: &OutboxRecord, _: &PublishError, will_retry: bool) {
+        self.push(format!("failed:{}:{will_retry}", record.id));
+    }
+    fn on_dead(&self, record: &OutboxRecord, _: &PublishError) {
+        self.push(format!("dead:{}", record.id));
+    }
+    fn on_error(&self, _: &BoxError) {
+        self.push("error".into());
+    }
+}
+
+#[tokio::test]
+async fn hooks_report_every_outcome() {
+    let (store, publisher) = fakes(
+        vec![record(1, 0), record(2, 0), record(3, 0)],
+        vec![Ok(vec![ok(1), err(2, Retriable), err(3, Fatal)])],
+    );
+    let events = Events::default();
+    relay(&store, &publisher)
+        .hooks(events.clone())
+        .tick()
+        .await
+        .unwrap();
+    assert_eq!(
+        events.take(),
+        [
+            "claimed:3",
+            "published:1",
+            "failed:2:true",
+            "failed:3:false",
+            "dead:3"
+        ]
+    );
+}
+
+/// Hands the wake handle to the test, then idles like a source that never fires by itself.
+struct HandOver(oneshot::Sender<Arc<Notify>>);
+
+impl WakeSource for HandOver {
+    async fn run(self, wake: Arc<Notify>) {
+        let _ = self.0.send(wake);
+        pending::<()>().await;
+    }
+}
+
+/// Runs the relay in the background; `stop` ends it and returns its result.
+struct Running {
+    stop: oneshot::Sender<()>,
+    handle: tokio::task::JoinHandle<Result<(), BoxError>>,
+}
+
+fn spawn(relay: Relay<MemoryStore, ScriptedPublisher>) -> Running {
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(relay.run_until(async {
+        let _ = stopped.await;
+    }));
+    Running { stop, handle }
+}
+
+impl Running {
+    async fn stop(self) -> Result<(), BoxError> {
+        let _ = self.stop.send(());
+        self.handle.await.unwrap()
+    }
+}
+
+const SECOND: Duration = Duration::from_secs(1);
+const HOUR: Duration = Duration::from_secs(3600);
+
+#[tokio::test(start_paused = true)]
+async fn drains_then_disconnects_on_shutdown() {
+    let (store, publisher) = fakes(vec![record(1, 0), record(2, 0), record(3, 0)], vec![]);
+    let running = spawn(relay(&store, &publisher));
+    tokio::time::sleep(SECOND).await;
+    running.stop().await.unwrap();
+    assert_eq!(*store.done.lock().unwrap(), [1, 2, 3]);
+    assert_eq!(publisher.connects.load(SeqCst), 1);
+    assert_eq!(publisher.disconnects.load(SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_failure_is_returned() {
+    let store = MemoryStore::new(vec![record(1, 0)]);
+    let publisher = ScriptedPublisher::failing_connect();
+    let result = relay(&store, &publisher).run_until(pending()).await;
+    assert_eq!(result.unwrap_err().to_string(), "connect down");
+    assert_eq!(store.claims.load(SeqCst), 0);
+    assert_eq!(publisher.disconnects.load(SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_failure_is_returned() {
+    let store = MemoryStore::new(vec![]);
+    let publisher = ScriptedPublisher::failing_disconnect();
+    let result = relay(&store, &publisher).run_until(async {}).await;
+    assert_eq!(result.unwrap_err().to_string(), "disconnect down");
+}
+
+#[tokio::test(start_paused = true)]
+async fn store_error_is_reported_and_the_loop_continues() {
+    let store = MemoryStore::with_failing_first_claim(vec![record(1, 0)]);
+    let publisher = ScriptedPublisher::new(vec![]);
+    let events = Events::default();
+    let running = spawn(relay(&store, &publisher).hooks(events.clone()));
+    tokio::time::sleep(SECOND).await;
+    running.stop().await.unwrap();
+    assert_eq!(events.take(), ["error", "claimed:1", "published:1"]);
+    assert_eq!(*store.done.lock().unwrap(), [1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wake_beats_a_long_poll_interval() {
+    let (store, publisher) = fakes(vec![], vec![]);
+    let (tx, rx) = oneshot::channel();
+    let running = spawn(
+        relay(&store, &publisher)
+            .poll_interval(HOUR)
+            .wake_source(HandOver(tx)),
+    );
+    let wake = rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    store.push(record(1, 0));
+    wake.notify_one();
+    tokio::time::sleep(SECOND).await;
+    assert_eq!(*store.done.lock().unwrap(), [1]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn wake_during_a_tick_is_not_lost() {
+    let store = MemoryStore::with_claim_delay(vec![], Duration::from_millis(500));
+    let publisher = ScriptedPublisher::new(vec![]);
+    let (tx, rx) = oneshot::channel();
+    let running = spawn(
+        relay(&store, &publisher)
+            .poll_interval(HOUR)
+            .wake_source(HandOver(tx)),
+    );
+    let wake = rx.await.unwrap();
+    // The first claim is already under way and finds nothing; the wake arrives meanwhile.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    store.push(record(1, 0));
+    wake.notify_one();
+    tokio::time::sleep(SECOND + Duration::from_millis(200)).await;
+    assert_eq!(*store.done.lock().unwrap(), [1]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_interrupts_the_idle_wait() {
+    let (store, publisher) = fakes(vec![], vec![]);
+    let running = spawn(relay(&store, &publisher).poll_interval(HOUR));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let result = tokio::time::timeout(SECOND, running.stop()).await;
+    result
+        .expect("shutdown must not wait for the poll interval")
+        .unwrap();
+    assert_eq!(publisher.disconnects.load(SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_mid_batch_finishes_the_batch() {
+    let store = MemoryStore::new(vec![record(1, 0), record(2, 0)]);
+    let publisher = ScriptedPublisher::with_delay(Duration::from_millis(500));
+    let running = spawn(relay(&store, &publisher));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(publisher.sent.lock().unwrap().len(), 1);
+    running.stop().await.unwrap();
+    assert_eq!(*store.done.lock().unwrap(), [1, 2]);
+    assert_eq!(publisher.disconnects.load(SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_is_noticed_between_non_empty_ticks() {
+    let backlog = (1..=1000).map(|id| record(id, 0)).collect();
+    let store = MemoryStore::new(backlog);
+    let publisher = ScriptedPublisher::with_delay(Duration::from_millis(10));
+    let running = spawn(relay(&store, &publisher).batch_size(1));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    running.stop().await.unwrap();
+    let done = store.done.lock().unwrap().len();
+    assert!((1..1000).contains(&done), "done {done}");
 }

@@ -15,7 +15,7 @@
     "@eventferry/postgres": "3.3.7"
   },
   "devDependencies": {
-    "@testcontainers/postgresql": "^10.0.0",
+    "@testcontainers/postgresql": "^12.2.3",
     "@testcontainers/redpanda": "^12.2.3",
     "@types/node": "^22.10.2",
     "@types/pg": "^8.23.1",

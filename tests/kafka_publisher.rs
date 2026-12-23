@@ -129,6 +129,99 @@ async fn same_key_same_partition_as_java_murmur2() {
 }
 
 #[tokio::test]
+async fn empty_key_is_a_key_that_hashes_to_one_partition() {
+    const PARTITIONS: u32 = 12;
+    let kafka = TestKafka::start().await;
+    let topic = TestKafka::unique_topic("orders");
+    kafka.create_topic(&topic, PARTITIONS as i32, &[]).await;
+    let publisher = connected(&kafka).await;
+
+    // Separate calls, so a sticky random partitioner cannot land on one partition by accident.
+    for i in 0..6 {
+        let results = publisher
+            .publish(&[message(i, &topic, "", b"v", &[])])
+            .await
+            .unwrap();
+        assert!(results[0].outcome.is_ok(), "{results:?}");
+    }
+
+    let expected = (murmur2(b"") & 0x7fff_ffff) % PARTITIONS;
+    for got in kafka.consume(&topic, 6).await {
+        assert_eq!(got.key.as_deref(), Some(&b""[..]));
+        assert_eq!(got.partition, expected as i32);
+    }
+    publisher.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn publish_span_carries_the_messaging_fields() {
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use tracing_subscriber::{Layer, Registry};
+
+    type Recorded = Vec<(String, Vec<(String, String)>)>;
+    #[derive(Clone, Default)]
+    struct Spans(Arc<Mutex<Recorded>>);
+    struct Fields(Vec<(String, String)>);
+    impl Visit for Fields {
+        fn record_debug(&mut self, f: &Field, v: &dyn std::fmt::Debug) {
+            self.0.push((f.name().to_string(), format!("{v:?}")));
+        }
+    }
+    impl<S: tracing::Subscriber> Layer<S> for Spans {
+        fn on_new_span(
+            &self,
+            a: &tracing::span::Attributes<'_>,
+            _: &tracing::Id,
+            _: Context<'_, S>,
+        ) {
+            let mut fields = Fields(Vec::new());
+            a.record(&mut fields);
+            self.0
+                .lock()
+                .unwrap()
+                .push((a.metadata().name().to_string(), fields.0));
+        }
+    }
+
+    let mock = MockCluster::new(1).unwrap();
+    mock.create_topic("orders", 1, 1).unwrap();
+    let publisher = KafkaPublisher::new(KafkaConfig::new([mock.bootstrap_servers()]));
+    publisher.connect().await.unwrap();
+
+    // Thread-local subscriber on this test's own (current-thread) runtime: no other test can interfere.
+    let spans = Spans::default();
+    let _guard = tracing::subscriber::set_default(Registry::default().with(spans.clone()));
+    let batch = [
+        message(1, "orders", "k", b"v", &[]),
+        message(2, "other", "k", b"v", &[]),
+    ];
+    publisher.publish(&batch).await.unwrap();
+
+    let spans = spans.0.lock().unwrap();
+    let (_, fields) = spans
+        .iter()
+        .find(|(n, _)| n == "publish")
+        .expect("a publish span");
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .unwrap_or_else(|| panic!("no field {name}: {fields:?}"))
+            .1
+            .trim_matches('"')
+            .to_string()
+    };
+    assert_eq!(field("otel.name"), "orders publish");
+    assert_eq!(field("otel.kind"), "producer");
+    assert_eq!(field("messaging.system"), "kafka");
+    assert_eq!(field("messaging.operation.type"), "publish");
+    assert_eq!(field("messaging.destination.name"), "orders");
+    assert_eq!(field("messaging.batch.message_count"), "2");
+}
+
+#[tokio::test]
 async fn oversized_record_fails_alone() {
     let kafka = TestKafka::start().await;
     let topic = TestKafka::unique_topic("orders");

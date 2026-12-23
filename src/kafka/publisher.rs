@@ -173,12 +173,11 @@ async fn send(producer: &Client, messages: &[PublishableMessage]) -> Vec<Publish
                 value: Some(value),
             });
         }
-        let mut record = FutureRecord::<str, [u8]>::to(&m.topic)
+        // An empty key stays a key: it hashes to one fixed partition, as in TypeScript.
+        let record = FutureRecord::<str, [u8]>::to(&m.topic)
             .payload(&m.value)
+            .key(&m.key)
             .headers(headers);
-        if !m.key.is_empty() {
-            record = record.key(&m.key);
-        }
         queued.push(producer.send_result(record).map_err(|(e, _)| e));
     }
 

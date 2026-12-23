@@ -21,13 +21,21 @@ const ALIASES: &[&[&str]] = &[
 /// * 80 seconds with one: the same two sends, but each is a transaction of up to 40 seconds, because
 ///   its commit and its abort may take `connect_timeout` each.
 ///
-/// Recovery comes on top. A broken producer is replaced first: connecting takes up to
-/// `connect_timeout`, or twice that with a transactional id, and may have to wait as long again for
-/// a connect whose caller gave up. With a transactional id there is more: after a fence the publisher
-/// may connect again and send the batch once more (see
-/// [`auto_recover_from_fence`](Self::auto_recover_from_fence)), and after a sequence error each
-/// transaction is repeated once, so a batch can go out four times. All of it together is 60 seconds
-/// without a transactional id and 300 seconds with one.
+/// Recovery comes on top. A broken producer is replaced, before the batch and also before a record
+/// that is sent again alone: connecting takes up to `connect_timeout`, or twice that with a
+/// transactional id. Before the batch it may have to wait as long again for a connect whose caller
+/// gave up. With a transactional id there is more: after a fence the publisher may connect again and
+/// send the batch once more (see [`auto_recover_from_fence`](Self::auto_recover_from_fence)), and
+/// after a sequence error each transaction is repeated once, so a batch can go out four times. All of
+/// it together is
+///
+/// * 70 seconds without a transactional id: 20 to connect, 20 for the batch, 10 to connect again and
+///   20 for the record alone.
+/// * 320 seconds with one: 40 to connect, 80 for the batch, 20 to connect after a fence, 80 for the
+///   batch again, 20 to connect once more and 80 for the record alone.
+///
+/// With a transactional id, a record for a topic this client may not write to usually costs the
+/// producer. A batch with many of them connects again and again, until the 10 seconds are over.
 ///
 /// A relay tick publishes its batch and then the dead-letter copies, which can double these times.
 /// Once a tick outlasts the claim timeout ([`crate::DEFAULT_CLAIM_TIMEOUT`], 60 seconds), another

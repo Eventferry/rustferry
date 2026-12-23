@@ -37,9 +37,14 @@ fn write_value(out: &mut Vec<u8>, value: &Value) {
             } else if let Some(u) = n.as_u64() {
                 out.extend_from_slice(u.to_string().as_bytes());
             } else {
-                // serde_json never holds NaN or infinity, so the value is finite.
-                let f = n.as_f64().unwrap_or_default();
-                out.extend_from_slice(ryu_js::Buffer::new().format_finite(f).as_bytes());
+                // serde_json never holds NaN or infinity; a number that does not fit f64
+                // (only possible with `arbitrary_precision`) becomes `null`, like `JSON.stringify(Infinity)`.
+                match n.as_f64() {
+                    Some(f) => {
+                        out.extend_from_slice(ryu_js::Buffer::new().format_finite(f).as_bytes())
+                    }
+                    None => out.extend_from_slice(b"null"),
+                }
             }
         }
         Value::String(s) => write_string(out, s),

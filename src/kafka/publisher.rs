@@ -345,7 +345,8 @@ fn shared_result(
 
 /// What the error of a failed transaction means for `m`. If a message for `topic` caused it, a
 /// record of another topic is not at fault and must not count an attempt, or a missing topic would
-/// use up those of the healthy ones. By topic, because what one message for it met awaits them all.
+/// use up those of the healthy ones. By topic and not by record, so that many records of a missing
+/// topic cost one delivery timeout together and not one each.
 fn shared_error(error: &PublishError, topic: Option<&str>, m: &PublishableMessage) -> PublishError {
     use PublishErrorKind::{Backpressure, Quota, Retriable};
     match topic {

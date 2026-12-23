@@ -257,7 +257,7 @@ Limits you should know before you go to production:
 - **`auto_recover_from_fence` is off by default.** Turned on, a fenced publisher connects again, takes its id back and sends the batch once more. That fences the other producer, so two instances that share an id would throw each other out. Turn it on only if there is never more than one. The relay still ends if the batch is fenced again, or if the publisher cannot connect again.
 - **A transactional batch commits as a whole or not at all.** What one bad record means for the others depends on its error:
   - The broker rejects it, for example because it is too large, or the client may not write to its topic. The records are then sent again, one transaction each, so that the healthy ones go through.
-  - It cannot be delivered, for example because its topic is missing. The records for that topic count a failed attempt. The others are put back without counting one. The same holds if this happens while the records are sent one by one.
+  - It cannot be delivered, for example because its topic is missing. The records for that topic count a failed attempt. The others are put back without counting one, so they are never lost to it, but they wait for as long as such records turn up in their batches. The same holds if this happens while the records are sent one by one.
   - No record is known to be the cause, for example because the commit fails. All records then count a failed attempt.
 
   Sending the records one by one starts no new send later than 10 seconds after the `publish` began, except for the first. The records it did not reach are put back without counting an attempt.

@@ -72,6 +72,7 @@ both_engines!(
     an_undecodable_row_only_kills_itself,
     empty_inputs_are_no_ops,
     purge_stops_at_max_rows_and_ignores_a_zero_batch,
+    the_readme_statement_puts_dead_rows_back,
 );
 
 tests_on!(
@@ -730,4 +731,26 @@ async fn purge_stops_at_max_rows_and_ignores_a_zero_batch(engine: Engine) {
     assert_eq!(purge(2, Some(3)).await.unwrap(), 3); // the last batch is cut to what remains
     assert_eq!(purge(2, Some(0)).await.unwrap(), 0);
     assert_eq!(purge(10, None).await.unwrap(), 2);
+}
+
+/// The statement in the README must do on these engines what it does on Postgres.
+async fn the_readme_statement_puts_dead_rows_back(engine: Engine) {
+    let (db, store) = setup(engine).await;
+    enqueue_all(&db, &store, vec![event("o-1", 1), event("o-2", 1)]).await;
+    let claimed = store.claim_batch(10).await.unwrap();
+    store.mark_dead(claimed[0].id).await.unwrap();
+    store.mark_done(&[claimed[1].id]).await.unwrap();
+
+    let readme = include_str!("../README.md");
+    let (_, rest) = readme.split_once("```sql\n").expect("an SQL block");
+    let (sql, _) = rest.split_once("```").expect("its end");
+    let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.replace("orders_outbox", &db.table)))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+
+    let revived = store.claim_batch(10).await.unwrap();
+    let revived: Vec<_> = revived.iter().map(|r| (r.id, r.attempts)).collect();
+    assert_eq!(revived, [(claimed[0].id, 0)]);
 }

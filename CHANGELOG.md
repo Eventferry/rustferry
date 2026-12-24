@@ -3,6 +3,13 @@
 All notable changes to this crate are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- MySQL 8.0.1+ and MariaDB 10.6+ (`mysql` feature): `MysqlStore` with transactional `enqueue`, claims, acknowledgements and `purge_done`; the SQL for the table and the retention index, identical to the TypeScript output. Relays of both kinds can share one table, with a note on MariaDB in the README.
+- The cross-tests in `interop/` also run on MySQL and MariaDB.
+
 ## [0.1.0] - 2026-12-24
 
 First release. A Rust relay for the eventferry outbox, interchangeable with the `@eventferry/*` npm packages.

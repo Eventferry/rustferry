@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
-description = "Transactional outbox for Postgres and Kafka, wire-compatible with the eventferry npm packages."
+description = "Transactional outbox for Postgres, MySQL, MariaDB and Kafka, wire-compatible with the eventferry npm packages."
 repository = "https://github.com/Eventferry/rustferry"
 readme = "README.md"
-keywords = ["outbox", "kafka", "postgres", "events"]
+keywords = ["outbox", "kafka", "postgres", "mysql", "events"]
 categories = ["database", "asynchronous"]
 include = ["/src/**", "/examples/orders.rs", "/README.md", "/CHANGELOG.md", "/LICENSE", "!._*"]
 
@@ -48,4 +48,4 @@ name = "interop"
 required-features = ["postgres", "mysql", "kafka"]
 
 [package.metadata.docs.rs]
-features = ["postgres", "kafka"]
+features = ["postgres", "mysql", "kafka"]

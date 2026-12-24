@@ -37,6 +37,7 @@ export async function createTopic(
     await admin.createTopics({
       topics: [{ topic, numPartitions: partitions, configEntries }],
       waitForLeaders: true,
+      timeout: 30_000, // kafkajs waits 5 s by default, too short on a busy machine
     });
   } finally {
     await admin.disconnect();

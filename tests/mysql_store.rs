@@ -73,6 +73,8 @@ both_engines!(
     empty_inputs_are_no_ops,
     purge_stops_at_max_rows_and_ignores_a_zero_batch,
     the_readme_statement_puts_dead_rows_back,
+    a_burst_is_claimed_without_a_scan_per_row,
+    a_large_claim_is_capped,
 );
 
 tests_on!(
@@ -753,4 +755,73 @@ async fn the_readme_statement_puts_dead_rows_back(engine: Engine) {
     let revived = store.claim_batch(10).await.unwrap();
     let revived: Vec<_> = revived.iter().map(|r| (r.id, r.attempts)).collect();
     assert_eq!(revived, [(claimed[0].id, 0)]);
+}
+
+/// Writes `n` due rows, each of its own aggregate, in one statement.
+async fn insert_burst(db: &TestDb, n: usize) {
+    let rows: Vec<_> = (0..n)
+        .map(|i| format!("('{i}', 'order', 'o-{i}', 'orders', '{{}}', '{{}}')"))
+        .collect();
+    let sql = format!(
+        "INSERT INTO {} (message_id, aggregate_type, aggregate_id, topic, payload, headers) VALUES {}",
+        db.table,
+        rows.join(",")
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+/// After a burst the statistics still describe the old, small table. The claim must not fall for
+/// a plan that reads the table once for every due row. Counts rows, because time says little.
+async fn a_burst_is_claimed_without_a_scan_per_row(engine: Engine) {
+    let db = TestDb::start(engine).await;
+    let ddl = create_migration_sql(&db.table).unwrap();
+    // Without the automatic update the statistics stay as they are right after a burst.
+    let ddl = ddl.replace("ENGINE=InnoDB", "ENGINE=InnoDB STATS_AUTO_RECALC=0");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    insert_burst(&db, 2_000).await;
+
+    // One connection, so that its session counters cover the whole claim.
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*db.pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let rows_read = async || {
+        let counters = sqlx::query("SHOW SESSION STATUS LIKE 'Handler_read%'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let counters = counters.iter().map(|r| r.get::<String, _>(1));
+        counters.map(|n| n.parse::<u64>().unwrap()).sum::<u64>()
+    };
+    let store = MysqlStore::new(pool.clone()).table(&db.table).unwrap();
+    let before = rows_read().await;
+    assert_eq!(store.claim_batch(500).await.unwrap().len(), 500);
+    let read = rows_read().await - before;
+    assert!(read < 50_000, "{read} rows read to claim 500 of 2,000");
+
+    // The hint names the index. A table whose index has another name must still work.
+    let rename = format!(
+        "ALTER TABLE {0} RENAME INDEX idx_{0}_agg_order TO renamed",
+        db.table
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(rename))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(store.claim_batch(500).await.unwrap().len(), 500);
+}
+
+/// MariaDB turns a list of 1,000 ids into a join, and the claim would then lock the whole table.
+async fn a_large_claim_is_capped(engine: Engine) {
+    let (db, store) = setup(engine).await;
+    insert_burst(&db, 1_001).await;
+    assert_eq!(store.claim_batch(5_000).await.unwrap().len(), 999);
+    assert_eq!(store.claim_batch(5_000).await.unwrap().len(), 2);
 }

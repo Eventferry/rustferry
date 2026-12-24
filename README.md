@@ -216,7 +216,7 @@ The waker holds its own connection and reconnects when it drops. The poll interv
 
 ## MySQL and MariaDB
 
-`MysqlStore` works like `PostgresStore`. Everything on this page holds for both, except for the notify trigger and the waker, which only Postgres has.
+`MysqlStore` works like `PostgresStore`. This page holds for both, except for the notify trigger and the waker, which only Postgres has, and for the points below.
 
 ```rust,no_run
 use eventferry::kafka::{KafkaConfig, KafkaPublisher};
@@ -248,6 +248,8 @@ What to know about these servers:
 - **Password login on MySQL 8.** Its default login method sends the password over TLS or encrypted with RSA. Turn on a TLS feature of `sqlx`, or its feature `mysql-rsa` for a connection without TLS. Without either, the login fails with an error that names both. It can work by chance for a while: once another client has logged in, the server remembers the password until it restarts.
 - **The clock.** The table stores times without a zone. eventferry writes and compares them in the server's global `time_zone`, whatever the zone of the session, because the TypeScript packages do the same with their default settings. If you set another session time zone in the TypeScript pool, the two relays disagree about the time, and one can take rows the other has just claimed. The best zone for the server is UTC: in a zone with daylight saving time, claims and retries are off by an hour when the clocks change.
 - **The retention index.** MySQL has no `CREATE INDEX IF NOT EXISTS`, so run the output of `create_retention_index_sql` only once. The table's SQL is safe to repeat.
+- **What the servers do to JSON.** MySQL can change the last digit of a number that uses the full precision of an `f64`: `23.308445025757262` comes back as `23.308445025757266`. Amounts such as `1249.99` are safe. Send a string if every digit counts. MariaDB refuses payloads nested 32 levels or deeper, MySQL those deeper than 100. `enqueue` then returns an error inside your transaction.
+- **Batch size.** One claim takes at most 999 rows, even if `Relay::batch_size` is higher. The relay goes on with the next ones at once.
 - **No wake-ups.** The relay finds new rows at its next poll, after 200 ms at most by default. Change that with `Relay::poll_interval`.
 - **`purge_done` and the binlog.** It deletes under `READ COMMITTED`, which a server with `binlog_format=STATEMENT` refuses. `ROW`, the default of MySQL, and `MIXED`, the default of MariaDB, both work.
 - **Deadlocks.** InnoDB can end one by rolling back either side. The store repeats its own statements then. Your own transactions need the same care as always.
@@ -269,7 +271,7 @@ This is tested. The [`interop/`](./interop) tests run the compiled Rust example 
 
 Three things to keep in mind:
 
-- On MariaDB, the TypeScript relay (`@eventferry/mysql` 3.5.0) can claim two events of one aggregate at once while your service writes, and they can then arrive in the wrong order. This happens without the Rust relay too, and it does not happen on MySQL. The Rust relay does not do it, so run only Rust relays there if the order matters.
+- On MySQL and MariaDB, the TypeScript relay (`@eventferry/mysql` 3.5.0) can claim two events of one aggregate at once while your service writes, and they can then arrive in the wrong order. MariaDB is hit much more often; on MySQL it takes a long backlog. This happens without the Rust relay too. The Rust relay does not do it, so run only Rust relays there if the order matters.
 - Give every running instance its own `transactional_id`, TypeScript instances included. See [Delivery](#delivery).
 - In a row you wrote by hand, a header value that is not a string is sent as its JSON text. `{"retry": 3}` goes out as `"3"`.
 

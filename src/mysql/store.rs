@@ -25,6 +25,10 @@ const NOW: &str = "CONVERT_TZ(UTC_TIMESTAMP(3), '+00:00', @@global.time_zone)";
 const BEGIN_READ_COMMITTED: &str =
     "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; START TRANSACTION";
 
+/// The most rows one claim takes. MariaDB turns a list of 1,000 ids into a join, and may then lock
+/// the whole table for it.
+const MAX_CLAIM: u32 = 999;
+
 /// How often one claim looks for rows that are not being claimed by another relay.
 const CLAIM_ROUNDS: usize = 10;
 
@@ -205,10 +209,9 @@ type Claimed = (OutboxRecord, String, Option<String>);
 impl MysqlStore {
     /// Finds due rows without a lock, then claims those that no other relay is claiming.
     ///
-    /// The TypeScript store finds and locks in one statement. Under READ COMMITTED, and on
-    /// MariaDB always, that statement can take two rows of one aggregate: it returns the newest
-    /// rows, but looks for earlier ones in its older snapshot. It also locks every row it
-    /// passes, so it deadlocks with callers that enqueue.
+    /// `@eventferry/mysql` 3.5.0 finds and locks in one statement. That statement can take two rows
+    /// of one aggregate: it returns the newest rows, but looks for earlier ones in its older
+    /// snapshot. It also locks every row it passes, so it deadlocks with callers that enqueue.
     async fn claim(&self, limit: u32) -> Result<Vec<Claimed>, sqlx::Error> {
         let t = &self.table;
         // Same conditions as the TypeScript store, which relays of both kinds share: a row
@@ -222,9 +225,12 @@ impl MysqlStore {
   )",
             micros(self.claim_timeout)
         );
+        // The hint is for MySQL after a burst of inserts. Its statistics are then out of date, and
+        // it would read the table once for every due row. Unlike FORCE INDEX, the hint is ignored
+        // where the index has another name.
         let is_head = format!(
             "NOT EXISTS (
-        SELECT 1
+        SELECT /*+ INDEX(earlier idx_{t}_agg_order) */ 1
         FROM `{t}` earlier
         WHERE earlier.aggregate_id = o.aggregate_id
           AND earlier.id < o.id
@@ -331,7 +337,7 @@ impl OutboxStore for MysqlStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let claimed = retry_deadlocks(|| self.claim(limit)).await?;
+        let claimed = retry_deadlocks(|| self.claim(limit.min(MAX_CLAIM))).await?;
         let mut records = Vec::with_capacity(claimed.len());
         for (record, payload, headers) in claimed {
             match decode_json(&payload, headers.as_deref()) {

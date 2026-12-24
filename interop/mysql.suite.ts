@@ -9,7 +9,7 @@ type EnqueueInput = OutboxMessageInput & { traceId?: string };
 
 /**
  * The tests for one server; `env` names the variable with its URL. Each server has its own test
- * file, so that vitest runs them side by side. The dead-letter topic and the Kafka side do not
+ * file, so that they can run side by side (see vitest.config.ts). The dead-letter topic and the Kafka side do not
  * depend on the database: interop.test.ts has them.
  */
 export const mysqlSuite = (engine: string, env: string) => describe(`eventferry Rust crate and @eventferry/mysql on ${engine}`, () => {

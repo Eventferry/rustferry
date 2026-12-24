@@ -43,7 +43,7 @@ Tested against Postgres 16, MySQL 8.0, MariaDB 10.11, Apache Kafka 3.8 and Redpa
 
 ```toml
 [dependencies]
-eventferry = { version = "0.1", features = ["postgres", "kafka"] }
+eventferry = { version = "0.2", features = ["postgres", "kafka"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 serde_json = "1"
@@ -58,7 +58,7 @@ Cargo features, none on by default:
 | Feature | What it is for |
 | --- | --- |
 | `postgres` | `PostgresStore`, `PostgresNotifyWaker` and the SQL for the table, the notify trigger and the retention index. |
-| `mysql` | `MysqlStore` for MySQL and MariaDB, and the SQL for the table and the retention index. Not in 0.1.0. |
+| `mysql` | `MysqlStore` for MySQL and MariaDB, and the SQL for the table and the retention index. Since 0.2.0. |
 | `kafka` | `KafkaPublisher` and `KafkaConfig`. librdkafka is compiled from source, so you need a C toolchain and the first build takes a while. |
 | `kafka-ssl` | TLS, and SASL with SCRAM, to the brokers. Links OpenSSL from your system. |
 | `kafka-ssl-vendored` | The same, with OpenSSL built from source. |
@@ -271,7 +271,7 @@ This is tested. The [`interop/`](./interop) tests run the compiled Rust example 
 
 Three things to keep in mind:
 
-- On MySQL and MariaDB, the TypeScript relay (`@eventferry/mysql` 3.5.0) can claim two events of one aggregate at once while your service writes, and they can then arrive in the wrong order. MariaDB is hit much more often; on MySQL it takes a long backlog. This happens without the Rust relay too. The Rust relay does not do it, so run only Rust relays there if the order matters.
+- On MySQL and MariaDB, use `@eventferry/mysql` 3.5.1 or later. Older versions can claim two events of one aggregate at once while your service writes, and they can then arrive in the wrong order. That happens without the Rust relay too.
 - Give every running instance its own `transactional_id`, TypeScript instances included. See [Delivery](#delivery).
 - In a row you wrote by hand, a header value that is not a string is sent as its JSON text. `{"retry": 3}` goes out as `"3"`.
 
@@ -285,7 +285,7 @@ Five differences are deliberate:
 4. **Header order** is not part of the contract. Rust writes headers in alphabetical order.
 5. **JSON deeper than 128 levels, and numbers that do not fit an `f64`** (such as `1e400`), cannot be decoded. That row is logged and marked `dead` without a dead-letter copy. The rest of its batch goes on. The log names the row id and the table, never the payload.
 
-Four smaller ones change no message: on MySQL and MariaDB the claim finds rows without a lock and then locks just those, so that it does not deadlock with your transactions; `purge_done` treats `max_rows` as an exact limit, while TypeScript stops after the statement that reaches it; the dead-letter copies of a batch go out together instead of one by one; and records put back after a fence are due after 1 second instead of at once.
+Three smaller ones change no message: `purge_done` treats `max_rows` as an exact limit, while TypeScript stops after the statement that reaches it; the dead-letter copies of a batch go out together instead of one by one; and records put back after a fence are due after 1 second instead of at once.
 
 ## Delivery
 

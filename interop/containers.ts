@@ -38,6 +38,7 @@ async function startMysql(image: string): Promise<string> {
       .withEnvironment({ MYSQL_ALLOW_EMPTY_PASSWORD: "1", MYSQL_DATABASE: "test" })
       .withCommand(["--default-time-zone=+03:00"])
       .withExposedPorts(3306)
+      .withStartupTimeout(120_000) // the first start creates the database, slowly on a busy machine
       .start(),
   );
   started.push(container);

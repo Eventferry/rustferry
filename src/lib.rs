@@ -49,9 +49,13 @@ mod json;
 #[cfg(feature = "kafka")]
 pub mod kafka;
 mod message;
+#[cfg(feature = "mysql")]
+pub mod mysql;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 mod relay;
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+mod sql;
 mod traits;
 mod types;
 

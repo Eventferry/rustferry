@@ -1,7 +1,7 @@
 //! DDL generators. The text matches `@eventferry/postgres` byte for byte, so both
 //! libraries can create (and share) the same table.
 
-use super::{InvalidIdentifier, check_identifier};
+use crate::sql::{InvalidIdentifier, check_identifier};
 
 const MIGRATION: &str = r#"
 CREATE TABLE IF NOT EXISTS {t} (

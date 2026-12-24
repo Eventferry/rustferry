@@ -5,18 +5,12 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
-use super::{InvalidIdentifier, check_identifier};
+use crate::sql::{
+    DEAD, DONE, FAILED, InvalidIdentifier, LIVE_STATUSES, TraceInjector, check_identifier,
+    decode_json, text,
+};
 use crate::types::{BoxError, OutboxRecord, OutboxStatus};
 use crate::{DEFAULT_CLAIM_TIMEOUT, OutboxMessage, OutboxStore};
-
-// Statuses a late acknowledgement may still change: pending and processing. A relay that
-// stalled past the claim timeout must not resurrect a row another relay already finished.
-const LIVE_STATUSES: &str = "0, 1";
-const DONE: i16 = 2;
-const FAILED: i16 = 3;
-const DEAD: i16 = 4;
-
-type TraceInjector = Arc<dyn Fn(&mut BTreeMap<String, String>) + Send + Sync>;
 
 /// Outbox store backed by Postgres.
 #[derive(Clone)]
@@ -281,36 +275,4 @@ RETURNING o.id, o.message_id::text AS message_id, o.aggregate_type, o.aggregate_
             .await?;
         Ok(())
     }
-}
-
-fn decode_json(
-    payload: &str,
-    headers: Option<&str>,
-) -> Result<(serde_json::Value, BTreeMap<String, String>), BoxError> {
-    let headers = match headers {
-        Some(text) => decode_headers(serde_json::from_str(text)?)?,
-        None => BTreeMap::new(), // SQL NULL, as `headers ?? {}` in TypeScript
-    };
-    Ok((serde_json::from_str(payload)?, headers))
-}
-
-/// A header value that is not a string becomes its JSON text; JSON `null` means no headers.
-fn decode_headers(value: serde_json::Value) -> Result<BTreeMap<String, String>, BoxError> {
-    use serde_json::Value;
-    match value {
-        Value::Null => Ok(BTreeMap::new()),
-        Value::Object(map) => Ok(map
-            .into_iter()
-            .map(|(k, v)| match v {
-                Value::String(s) => (k, s),
-                other => (k, text(crate::json::to_js_json(&other))),
-            })
-            .collect()),
-        _ => Err("headers is not a JSON object".into()),
-    }
-}
-
-fn text(bytes: Vec<u8>) -> String {
-    // The writer emits valid UTF-8 only.
-    String::from_utf8_lossy(&bytes).into_owned()
 }

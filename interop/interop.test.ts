@@ -8,7 +8,7 @@ import {
 } from "@eventferry/postgres";
 import type { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { collectMessages, createTopic, newPool, uniqueName, type ConsumedMessage } from "./helpers.js";
+import { CORPUS, byMessageId, collectMessages, createTopic, newPool, pgUrl, uniqueName, uuid } from "./helpers.js";
 import { drained, rust, rustBin, startRustRelay, tsRelay, until, type RunningRelay } from "./relays.js";
 
 // Not provoked here, because nothing outside the process can cause them: quota errors,
@@ -55,9 +55,9 @@ async function drainWith(relay: RunningRelay, table: string): Promise<number[]> 
   }
 }
 
-const drainRust = (table: string, dlq: string) => drainWith(startRustRelay(table, dlq), table);
+const drainRust = (table: string, dlq: string) => drainWith(startRustRelay(pgUrl(), table, dlq), table);
 const drainTs = async (table: string, dlq: string) => {
-  const relay = tsRelay(pool, table, dlq);
+  const relay = tsRelay(new PostgresStore({ pool, table }), dlq);
   await relay.start();
   return drainWith(relay, table);
 };
@@ -66,35 +66,15 @@ function omit(headers: Record<string, string>, names: string[]): Record<string, 
   return Object.fromEntries(Object.entries(headers).filter(([k]) => !names.includes(k)));
 }
 
-/** A fixed, valid UUID per index, so that two tables hold the same message ids. */
-function uuid(n: number): string {
-  return `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
-}
-
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-function byMessageId(messages: ConsumedMessage[]): Record<string, unknown> {
-  return Object.fromEntries(
-    messages.map((m) => [
-      m.headers["message-id"],
-      {
-        key: m.key,
-        value: m.value.toString("utf8"),
-        valueHex: m.value.toString("hex"),
-        headers: m.headers,
-        partition: m.partition,
-      },
-    ]),
-  );
-}
 
 describe("eventferry Rust crate and @eventferry/* npm packages", () => {
   it("emits the same migration SQL", async () => {
     const table = uniqueName("orders_outbox");
-    expect(await rust(["ddl", table])).toBe(createMigrationSql(table));
-    expect(await rust(["ddl", table, "migration"])).toBe(createMigrationSql(table));
-    expect(await rust(["ddl", table, "notify"])).toBe(createNotifyTriggerSql(table, "orders_channel"));
-    expect(await rust(["ddl", table, "retention"])).toBe(createRetentionIndexSql(table));
+    expect(await rust(pgUrl(), ["ddl", table])).toBe(createMigrationSql(table));
+    expect(await rust(pgUrl(), ["ddl", table, "migration"])).toBe(createMigrationSql(table));
+    expect(await rust(pgUrl(), ["ddl", table, "notify"])).toBe(createNotifyTriggerSql(table, "orders_channel"));
+    expect(await rust(pgUrl(), ["ddl", table, "retention"])).toBe(createRetentionIndexSql(table));
   });
 
   it("stores identical rows", async () => {
@@ -136,7 +116,7 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
     const rustTable = await newTable("orders_rust");
     const tsTable = await newTable("orders_ts");
 
-    await rust(["enqueue", rustTable], messages.map((m) => JSON.stringify(m)).join("\n") + "\n");
+    await rust(pgUrl(), ["enqueue", rustTable], messages.map((m) => JSON.stringify(m)).join("\n") + "\n");
 
     await tsEnqueue(tsTable, messages);
 
@@ -149,37 +129,6 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
   });
 
   it("publishes identical messages", async () => {
-    // Raw jsonb text, so that each side parses and writes the number exactly as it was stored.
-    // Left out on purpose: integers beyond +-(2^53 - 1). Rust keeps them exact, TypeScript
-    // rounds them to a double; that difference is deliberate. `1e400` is left out as well
-    // (JavaScript reads Infinity, Rust dead-letters the row), and so is `\u0000`, which jsonb refuses.
-    const corpus = [
-      '{"b":1.0,"a":2}',
-      "-0",
-      "1e21",
-      "1e20",
-      "1e-7",
-      "0.000001",
-      "123456789.123456789",
-      "51.248178375505404",
-      "31.245270191439438",
-      "5e-324",
-      "1.7976931348623157e308",
-      "9007199254740991",
-      "-9007199254740991",
-      "-1",
-      "-123456789012",
-      '{"b":1,"10":2,"2":3,"01":4,"4294967294":5,"4294967295":6,"-1":7}',
-      '{"0":{"1":{"2":"x","b":1}},"a":{"10":1,"9":2,"x":[{"7":1,"3":2}]}}',
-      '{"a":1,"a":2}',
-      "{}",
-      '{"ключ":1,"キー":{"ü":[1]},"a":2,"ş":"😀"}',
-      '"\\u001f\\u007f\\u2028/ş😀"',
-      '[null,true,false,"",{},[]]',
-      "null",
-      "true",
-      '{"a":[1.50,{"z":1,"b":2}]}',
-    ];
     interface Row {
       aggregateId: string;
       payload: string;
@@ -190,7 +139,7 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
       abandoned?: boolean;
     }
     const rows: Row[] = [
-      ...corpus.map((payload, i) => ({
+      ...CORPUS.map((payload, i) => ({
         aggregateId: `corpus-${i}`,
         payload,
         key: null,
@@ -262,8 +211,8 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
 
     // The TypeScript relay joins only when the Rust relay has finished a row, so that both
     // work on a nearly full table and the claim, SKIP LOCKED and the hand-over really race.
-    const rustRelay = startRustRelay(table, dlq);
-    const ts = tsRelay(pool, table, dlq);
+    const rustRelay = startRustRelay(pgUrl(), table, dlq);
+    const ts = tsRelay(new PostgresStore({ pool, table }), dlq);
     try {
       await until("the Rust relay to finish a row", [rustRelay], 60_000, async () => {
         return ((await pool.query(`SELECT 1 FROM ${table} WHERE status = 2 LIMIT 1`)).rowCount ?? 0) > 0;
@@ -386,7 +335,7 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
         payload: { n },
       }));
       // The first library writes the rows with its own `enqueue`; no message id is given.
-      if (first === "rust") await rust(["enqueue", table], messages.map((m) => JSON.stringify(m)).join("\n") + "\n");
+      if (first === "rust") await rust(pgUrl(), ["enqueue", table], messages.map((m) => JSON.stringify(m)).join("\n") + "\n");
       else await tsEnqueue(table, messages);
 
       const rows = async () =>
@@ -408,7 +357,7 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
           unprocessed: boolean;
         }[];
 
-      const relay = first === "rust" ? startRustRelay(table, dlq) : tsRelay(pool, table, dlq);
+      const relay = first === "rust" ? startRustRelay(pgUrl(), table, dlq) : tsRelay(new PostgresStore({ pool, table }), dlq);
       try {
         await relay.start?.();
         // `failed` lasts only a moment before the relay claims the row again, so wait for the
@@ -464,7 +413,7 @@ describe("eventferry Rust crate and @eventferry/* npm packages", () => {
         `INSERT INTO ${table} (aggregate_type, aggregate_id, topic, payload) VALUES ('order', 'order-1', $1, $2::jsonb)`,
         [topic, JSON.stringify(payload)],
       );
-      const relay = kind === "rust" ? startRustRelay(table, dlq) : tsRelay(pool, table, dlq);
+      const relay = kind === "rust" ? startRustRelay(pgUrl(), table, dlq) : tsRelay(new PostgresStore({ pool, table }), dlq);
       const state = async () =>
         (
           await pool.query(

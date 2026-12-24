@@ -1,17 +1,19 @@
 //! Command line behind the cross-tests in `interop/`, which run it next to the npm packages.
 //!
 //! ```text
-//! interop ddl <table> [migration|notify|retention]   # prints the SQL, no trailing newline
+//! interop ddl <table> [migration|notify|retention]   # prints the SQL, no trailing newline (notify: Postgres only)
 //! interop enqueue <table>                            # stdin: one message as JSON per line
+//! interop claim <table>                              # claims all due rows, prints their ids as a JSON array
 //! interop relay <table> <dlq-topic>                  # drains the table, then prints the ids it published
 //! ```
 //!
 //! `relay` also ends, after finishing its batch, on SIGINT. Its last stdout line is
 //! `{"published":[<record ids>]}`; what the relay logs goes to stderr.
 //!
-//! Connection settings come from `PG_URL` and `KAFKA_BROKERS`. A message line uses the field names
-//! of the TypeScript `OutboxMessageInput`: `topic`, `aggregateType`, `aggregateId`, `payload` and
-//! optionally `key`, `headers`, `messageId`, `traceId`.
+//! Connection settings come from `DATABASE_URL`, whose scheme (`postgres` or `mysql`) selects the
+//! store, and `KAFKA_BROKERS`. A message line uses the field names of the TypeScript
+//! `OutboxMessageInput`: `topic`, `aggregateType`, `aggregateId`, `payload` and optionally `key`,
+//! `headers`, `messageId`, `traceId`.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -19,12 +21,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eventferry::kafka::{KafkaConfig, KafkaPublisher};
-use eventferry::postgres::{
-    PostgresStore, create_migration_sql, create_notify_trigger_sql, create_retention_index_sql,
-};
-use eventferry::{BoxError, OutboxMessage, OutboxRecord, Relay, RelayHooks};
+use eventferry::mysql::{self, MysqlStore};
+use eventferry::postgres::{self, PostgresStore};
+use eventferry::{BoxError, OutboxMessage, OutboxRecord, OutboxStore, Relay, RelayHooks};
 use serde::Deserialize;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{MySqlPool, PgPool};
 
 /// Channel of the `notify` DDL; the tests compare it with the TypeScript function's output.
 const NOTIFY_CHANNEL: &str = "orders_channel";
@@ -63,6 +64,22 @@ impl RelayHooks for Report {
     }
 }
 
+/// Runs `$body` with a pool and a store for the database of `$url`. A macro, because the two
+/// databases have different types. `table` checks the name before the body can use it in a query.
+macro_rules! with_store {
+    ($url:expr, $table:expr, |$pool:ident, $store:ident| $body:block) => {
+        if $url.starts_with("mysql://") {
+            let $pool = MySqlPool::connect(&$url).await?;
+            let $store = MysqlStore::new($pool.clone()).table($table)?;
+            $body
+        } else {
+            let $pool = PgPool::connect(&$url).await?;
+            let $store = PostgresStore::new($pool.clone()).table($table)?;
+            $body
+        }
+    };
+}
+
 fn env(name: &str) -> Result<String, BoxError> {
     std::env::var(name).map_err(|_| format!("{name} is not set").into())
 }
@@ -73,20 +90,61 @@ async fn main() -> Result<(), BoxError> {
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .init();
+    let url = env("DATABASE_URL")?;
+    let is_mysql = url.starts_with("mysql://");
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["ddl", table] => print!("{}", create_migration_sql(table)?),
-        ["ddl", table, "migration"] => print!("{}", create_migration_sql(table)?),
-        ["ddl", table, "notify"] => print!("{}", create_notify_trigger_sql(table, NOTIFY_CHANNEL)?),
-        ["ddl", table, "retention"] => print!("{}", create_retention_index_sql(table)?),
-        ["enqueue", table] => enqueue(table).await?,
-        ["relay", table, dlq_topic] => relay(table, dlq_topic).await?,
-        _ => return Err("usage: interop ddl <table> [migration|notify|retention] | enqueue <table> | relay <table> <dlq-topic>".into()),
+        ["ddl", table] | ["ddl", table, "migration"] if is_mysql => {
+            print!("{}", mysql::create_migration_sql(table)?);
+        }
+        ["ddl", table, "retention"] if is_mysql => {
+            print!("{}", mysql::create_retention_index_sql(table)?);
+        }
+        ["ddl", table] | ["ddl", table, "migration"] => {
+            print!("{}", postgres::create_migration_sql(table)?);
+        }
+        ["ddl", table, "retention"] => {
+            print!("{}", postgres::create_retention_index_sql(table)?);
+        }
+        ["ddl", table, "notify"] if !is_mysql => {
+            print!("{}", postgres::create_notify_trigger_sql(table, NOTIFY_CHANNEL)?);
+        }
+        // One transaction for all lines, as a business transaction would write them.
+        ["enqueue", table] => with_store!(url, table, |pool, store| {
+            let mut tx = pool.begin().await?;
+            for message in messages()? {
+                store.enqueue(&mut tx, message).await?;
+            }
+            tx.commit().await?;
+        }),
+        ["claim", table] => with_store!(url, table, |_pool, store| {
+            let claimed = store.claim_batch(1_000).await?;
+            let ids: Vec<i64> = claimed.iter().map(|record| record.id).collect();
+            println!("{}", serde_json::json!(ids));
+        }),
+        ["relay", table, dlq_topic] => with_store!(url, table, |pool, store| {
+            let unfinished = format!("SELECT count(*) FROM {table} WHERE status IN (0, 1, 3)");
+            // Another relay may still hold rows as `processing`, so wait for those too.
+            let drained = async move {
+                loop {
+                    let open: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(unfinished.clone()))
+                        .fetch_one(&pool)
+                        .await
+                        .expect("count unfinished rows");
+                    if open == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            relay(store, dlq_topic, drained).await?;
+        }),
+        _ => return Err("usage: interop ddl <table> [migration|notify|retention] | enqueue <table> | claim <table> | relay <table> <dlq-topic>".into()),
     }
     Ok(())
 }
 
-async fn enqueue(table: &str) -> Result<(), BoxError> {
+fn messages() -> Result<Vec<OutboxMessage>, BoxError> {
     let mut stdin = String::new();
     std::io::stdin().read_to_string(&mut stdin)?;
     let messages = stdin
@@ -99,28 +157,15 @@ async fn enqueue(table: &str) -> Result<(), BoxError> {
                 .map_err(|e| format!("stdin line {}: {e}", n + 1))
         })
         .collect::<Result<Vec<_>, _>>()?;
-
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&env("PG_URL")?)
-        .await?;
-    let store = PostgresStore::new(pool.clone()).table(table)?;
-    // One transaction for all lines, as a business transaction would write them.
-    let mut tx = pool.begin().await?;
-    for message in messages {
-        store.enqueue(&mut tx, message).await?;
-    }
-    tx.commit().await?;
-    Ok(())
+    Ok(messages)
 }
 
-async fn relay(table: &str, dlq_topic: &str) -> Result<(), BoxError> {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&env("PG_URL")?)
-        .await?;
-    // `table` is validated here, before it is put into the query below.
-    let store = PostgresStore::new(pool.clone()).table(table)?;
+/// Runs a relay until `drained` completes.
+async fn relay(
+    store: impl OutboxStore,
+    dlq_topic: &str,
+    drained: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), BoxError> {
     let brokers = env("KAFKA_BROKERS")?;
     let brokers = brokers
         .split(',')
@@ -128,22 +173,8 @@ async fn relay(table: &str, dlq_topic: &str) -> Result<(), BoxError> {
     let publisher = KafkaPublisher::new(KafkaConfig::new(brokers));
 
     let published = Arc::new(Mutex::new(Vec::new()));
-    let unfinished = format!("SELECT count(*) FROM {table} WHERE status IN (0, 1, 3)");
     // Registered before the relay starts, so that an early SIGINT is not lost.
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    // Another relay may still hold rows as `processing`, so wait for those too.
-    let drained = async move {
-        loop {
-            let open: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(unfinished.clone()))
-                .fetch_one(&pool)
-                .await
-                .expect("count unfinished rows");
-            if open == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    };
     let shutdown = async move {
         tokio::select! {
             () = drained => {}

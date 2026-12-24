@@ -1,12 +1,15 @@
-import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
-import { RedpandaContainer, type StartedRedpandaContainer } from "@testcontainers/redpanda";
+import { PostgreSqlContainer } from "@testcontainers/postgresql";
+import { RedpandaContainer } from "@testcontainers/redpanda";
+import { createConnection } from "mysql2/promise";
+import { GenericContainer, type StartedTestContainer } from "testcontainers";
 
-let pg: StartedPostgreSqlContainer | undefined;
-let redpanda: StartedRedpandaContainer | undefined;
+let started: StartedTestContainer[] = [];
 
 // Pinned instead of `latest`, so that a run on another day talks to the same broker.
 const POSTGRES_IMAGE = "postgres:16-alpine";
 const REDPANDA_IMAGE = "redpandadata/redpanda:v26.3.2";
+const MYSQL_IMAGE = "mysql:8.0";
+const MARIADB_IMAGE = "mariadb:10.11";
 
 /**
  * testcontainers reads the port bindings once, right after the start, and throws this when a
@@ -25,27 +28,69 @@ async function startWithRetry<T>(start: () => Promise<T>, attempts = 3): Promise
   }
 }
 
-/** vitest global setup: one Postgres and one Redpanda for the whole run. */
-export async function setup(): Promise<void> {
-  pg = await startWithRetry(() => new PostgreSqlContainer(POSTGRES_IMAGE).start());
-  try {
-    redpanda = await startWithRetry(() => new RedpandaContainer(REDPANDA_IMAGE).start());
-  } catch (e) {
-    await pg.stop(); // teardown does not run when setup throws
-    pg = undefined;
-    throw e;
+/**
+ * Starts MySQL or MariaDB and returns its URL. The server runs in UTC+3: mysql2 sessions are in the
+ * server's zone and sqlx sessions in UTC, and the two relays must still agree on the time.
+ */
+async function startMysql(image: string): Promise<string> {
+  const container = await startWithRetry(() =>
+    new GenericContainer(image)
+      .withEnvironment({ MYSQL_ALLOW_EMPTY_PASSWORD: "1", MYSQL_DATABASE: "test" })
+      .withCommand(["--default-time-zone=+03:00"])
+      .withExposedPorts(3306)
+      .withStartupTimeout(120_000) // the first start creates the database, slowly on a busy machine
+      .start(),
+  );
+  started.push(container);
+  const url = `mysql://root@${container.getHost()}:${container.getMappedPort(3306)}/test`;
+  // The image first starts a temporary server without a port; only the real one answers here.
+  const deadline = Date.now() + 120_000;
+  for (;;) {
+    try {
+      const connection = await createConnection(url);
+      await connection.end();
+      return url;
+    } catch (e) {
+      if (Date.now() > deadline) throw e;
+      await new Promise((r) => setTimeout(r, 500));
+    }
   }
+}
 
+async function startPostgres(): Promise<string> {
+  const pg = await startWithRetry(() => new PostgreSqlContainer(POSTGRES_IMAGE).start());
+  started.push(pg);
+  return pg.getConnectionUri();
+}
+
+async function startRedpanda(): Promise<string> {
+  const redpanda = await startWithRetry(() => new RedpandaContainer(REDPANDA_IMAGE).start());
+  started.push(redpanda);
   // Topics are created by the tests. With auto-creation on, a record for a topic that does not
   // exist yet would just work; with it off, it fails as retriable until the topic appears.
   const config = await redpanda.exec(["rpk", "cluster", "config", "set", "auto_create_topics_enabled", "false"]);
   if (config.exitCode !== 0) throw new Error(`rpk cluster config set failed: ${config.output}`);
+  return redpanda.getBootstrapServers();
+}
 
-  process.env.PG_URL = pg.getConnectionUri();
-  process.env.KAFKA_BROKERS = redpanda.getBootstrapServers();
+/** vitest global setup: one container of each kind for the whole run. */
+export async function setup(): Promise<void> {
+  const results = await Promise.allSettled([
+    startPostgres(),
+    startMysql(MYSQL_IMAGE),
+    startMysql(MARIADB_IMAGE),
+    startRedpanda(),
+  ]);
+  const failed = results.find((r) => r.status === "rejected");
+  if (failed) {
+    await teardown(); // vitest does not call it when setup throws
+    throw failed.reason;
+  }
+  const names = ["PG_URL", "MYSQL_URL", "MARIADB_URL", "KAFKA_BROKERS"];
+  results.forEach((r, i) => (process.env[names[i]!] = (r as PromiseFulfilledResult<string>).value));
 }
 
 export async function teardown(): Promise<void> {
-  await redpanda?.stop();
-  await pg?.stop();
+  await Promise.all(started.map((container) => container.stop()));
+  started = [];
 }

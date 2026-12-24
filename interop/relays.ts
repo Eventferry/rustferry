@@ -1,8 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { Relay, type Logger } from "@eventferry/core";
+import { Relay, type Logger, type OutboxStore } from "@eventferry/core";
 import { KafkaPublisher } from "@eventferry/kafka";
-import { PostgresStore } from "@eventferry/postgres";
 import type { Pool } from "pg";
 import { brokers } from "./helpers.js";
 
@@ -12,7 +11,7 @@ export function rustBin(): string {
   if (!bin) {
     throw new Error(
       "EVENTFERRY_INTEROP_BIN is not set. Build the binary with " +
-        "`cargo build --example interop --features postgres,kafka` and point the variable at it; " +
+        "`cargo build --example interop --features postgres,mysql,kafka` and point the variable at it; " +
         "these tests never skip the Rust side.",
     );
   }
@@ -36,10 +35,13 @@ export interface RunningRelay {
   stop(): Promise<number[]>;
 }
 
-/** Runs the binary to completion with `stdin`; resolves with its stdout. For `ddl` and `enqueue`. */
-export function rust(args: string[], stdin = ""): Promise<string> {
+/**
+ * Runs the binary to completion with `stdin`; resolves with its stdout. For `ddl` and `enqueue`.
+ * The scheme of `url` selects the database.
+ */
+export function rust(url: string, args: string[], stdin = ""): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(rustBin(), args, { env: process.env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(rustBin(), args, { env: { ...process.env, DATABASE_URL: url }, stdio: ["pipe", "pipe", "pipe"] });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     child.stdout.on("data", (c: Buffer) => out.push(c));
@@ -57,9 +59,12 @@ export function rust(args: string[], stdin = ""): Promise<string> {
 }
 
 /** Starts `interop relay` now. It ends by itself when the table is drained, or on `stop()`. */
-export function startRustRelay(table: string, dlqTopic: string): RunningRelay {
+export function startRustRelay(url: string, table: string, dlqTopic: string): RunningRelay {
   const args = ["relay", table, dlqTopic];
-  const child: ChildProcess = spawn(rustBin(), args, { env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+  const child: ChildProcess = spawn(rustBin(), args, {
+    env: { ...process.env, DATABASE_URL: url },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   let stdout = "";
   let stderr = "";
   let failure: Error | undefined;
@@ -109,7 +114,7 @@ export function startRustRelay(table: string, dlqTopic: string): RunningRelay {
 }
 
 /** The published TypeScript relay, running in this process. */
-export function tsRelay(pool: Pool, table: string, dlqTopic: string): RunningRelay & { start(): Promise<void> } {
+export function tsRelay(store: OutboxStore, dlqTopic: string): RunningRelay & { start(): Promise<void> } {
   const published: number[] = [];
   const problems: string[] = [];
   const note = (level: string) => (msg: string, meta?: Record<string, unknown>) => {
@@ -117,7 +122,7 @@ export function tsRelay(pool: Pool, table: string, dlqTopic: string): RunningRel
   };
   const logger: Logger = { debug: () => undefined, info: () => undefined, warn: note("warn"), error: note("error") };
   const relay = new Relay({
-    store: new PostgresStore({ pool, table }),
+    store,
     publisher: new KafkaPublisher({ brokers: brokers() }),
     batchSize: 10,
     pollIntervalMs: 100,

@@ -5,7 +5,7 @@ use sqlx::postgres::PgListener;
 use sqlx::{Connection, PgConnection};
 use tokio::sync::Notify;
 
-use super::check_identifier;
+use crate::sql::check_identifier;
 use crate::traits::WakeSource;
 use crate::types::BoxError;
 

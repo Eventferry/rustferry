@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  <b>Transactional outbox for Postgres and Kafka.</b><br>
+  <b>Transactional outbox for Postgres, MySQL, MariaDB and Kafka.</b><br>
   Write your data and your events in one database transaction.<br>
   eventferry ferries the events to Kafka, at least once and in order per aggregate.
 </p>
@@ -27,17 +27,17 @@ The [transactional outbox](https://microservices.io/patterns/data/transactional-
 
 This is the Rust version of [eventferry](https://github.com/Eventferry/eventferry). It uses the same table and sends the same Kafka messages as the TypeScript packages `@eventferry/*`. You can run both against one table.
 
-In 0.1.0:
+What it does:
 
-- Postgres store: `enqueue` inside your transaction, claims with `FOR UPDATE SKIP LOCKED`, any number of relays per table.
+- Postgres store, and one for MySQL and MariaDB: `enqueue` inside your transaction, claims with `FOR UPDATE SKIP LOCKED`, any number of relays per table.
 - Kafka publisher on librdkafka: idempotent by default, optional transactional producer.
 - Retries with backoff, an error taxonomy, and a dead-letter topic.
 - Postgres `LISTEN`/`NOTIFY` wake-ups, so the relay need not wait for its poll interval.
 - Purging of old `done` rows, and trace headers through a hook.
 
-Planned, but not in 0.1.0: MySQL/MariaDB, SQL Server, WAL and binlog streaming, topic management, Schema Registry and AWS MSK IAM.
+Planned: SQL Server, WAL and binlog streaming, topic management, Schema Registry and AWS MSK IAM.
 
-Tested against Postgres 16, Apache Kafka 3.8 and Redpanda.
+Tested against Postgres 16, MySQL 8.0, MariaDB 10.11, Apache Kafka 3.8 and Redpanda.
 
 ## Installation
 
@@ -49,7 +49,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 serde_json = "1"
 ```
 
-eventferry takes a `sqlx::Transaction`, so your `sqlx` must be the same 0.9 release line. It enables no TLS feature of its own. Pick one for your database connection: `tls-rustls` or `tls-native-tls`.
+eventferry takes a `sqlx::Transaction`, so your `sqlx` must be the same 0.9 release line. It enables no TLS feature of its own. Pick one for your database connection: `tls-rustls` or `tls-native-tls`. For MySQL or MariaDB, write `mysql` instead of `postgres` in both feature lists.
 
 eventferry turns on the features `preserve_order` and `float_roundtrip` of `serde_json`, and Cargo then applies them to your whole build: a `serde_json::Map` keeps the order in which its keys were inserted, instead of sorting them.
 
@@ -58,12 +58,13 @@ Cargo features, none on by default:
 | Feature | What it is for |
 | --- | --- |
 | `postgres` | `PostgresStore`, `PostgresNotifyWaker` and the SQL for the table, the notify trigger and the retention index. |
+| `mysql` | `MysqlStore` for MySQL and MariaDB, and the SQL for the table and the retention index. Not in 0.1.0. |
 | `kafka` | `KafkaPublisher` and `KafkaConfig`. librdkafka is compiled from source, so you need a C toolchain and the first build takes a while. |
 | `kafka-ssl` | TLS, and SASL with SCRAM, to the brokers. Links OpenSSL from your system. |
 | `kafka-ssl-vendored` | The same, with OpenSSL built from source. |
 | `kafka-zstd` | The `zstd` compression codec. |
 
-Without `postgres` and `kafka` you get the relay, the traits and the types. Use them to write your own store or publisher.
+Without any of them you get the relay, the traits and the types. Use them to write your own store or publisher.
 
 The minimum Rust version is 1.94.
 
@@ -213,23 +214,64 @@ async fn run(pool: sqlx::PgPool, url: &str) -> Result<(), BoxError> {
 
 The waker holds its own connection and reconnects when it drops. The poll interval stays the upper bound for the delay, so do not set it very high.
 
+## MySQL and MariaDB
+
+`MysqlStore` works like `PostgresStore`. This page holds for both, except for the notify trigger and the waker, which only Postgres has, and for the points below.
+
+```rust,no_run
+use eventferry::kafka::{KafkaConfig, KafkaPublisher};
+use eventferry::mysql::{MysqlStore, create_migration_sql};
+use eventferry::{BoxError, OutboxMessage, Relay};
+use serde_json::json;
+
+async fn run(url: &str) -> Result<(), BoxError> {
+    let pool = sqlx::MySqlPool::connect(url).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(create_migration_sql("orders_outbox")?))
+        .execute(&pool)
+        .await?;
+    let store = MysqlStore::new(pool.clone()).table("orders_outbox")?;
+
+    let mut tx = pool.begin().await?;
+    // ... write your business rows here ...
+    let event = OutboxMessage::new("orders", "order", "order-1", json!({ "id": "order-1" }));
+    store.enqueue(&mut tx, event).await?;
+    tx.commit().await?;
+
+    let publisher = KafkaPublisher::new(KafkaConfig::new(["localhost:9092"]));
+    Relay::new(store, publisher).dlq_topic("orders.dlq").run().await
+}
+```
+
+What to know about these servers:
+
+- **Versions.** `SKIP LOCKED` needs MySQL 8.0.1 or MariaDB 10.6. The tests run on MySQL 8.0 and MariaDB 10.11.
+- **Password login on MySQL 8.** Its default login method sends the password over TLS or encrypted with RSA. Turn on a TLS feature of `sqlx`, or its feature `mysql-rsa` for a connection without TLS. Without either, the login fails with an error that names both. It can work by chance for a while: once another client has logged in, the server remembers the password until it restarts.
+- **The clock.** The table stores times without a zone. eventferry writes and compares them in the server's global `time_zone`, whatever the zone of the session, because the TypeScript packages do the same with their default settings. If you set another session time zone in the TypeScript pool, the two relays disagree about the time, and one can take rows the other has just claimed. The best zone for the server is UTC: in a zone with daylight saving time, claims and retries are off by an hour when the clocks change.
+- **The retention index.** MySQL has no `CREATE INDEX IF NOT EXISTS`, so run the output of `create_retention_index_sql` only once. The table's SQL is safe to repeat.
+- **What the servers do to JSON.** MySQL can change the last digit of a number that uses the full precision of an `f64`: `23.308445025757262` comes back as `23.308445025757266`. Amounts such as `1249.99` are safe. Send a string if every digit counts. MariaDB refuses payloads nested 32 levels or deeper, MySQL those deeper than 100. `enqueue` then returns an error inside your transaction.
+- **Batch size.** One claim takes at most 999 rows, even if `Relay::batch_size` is higher. The relay goes on with the next ones at once.
+- **No wake-ups.** The relay finds new rows at its next poll, after 200 ms at most by default. Change that with `Relay::poll_interval`.
+- **`purge_done` and the binlog.** It deletes under `READ COMMITTED`, which a server with `binlog_format=STATEMENT` refuses. `ROW`, the default of MySQL, and `MIXED`, the default of MariaDB, both work.
+- **Deadlocks.** InnoDB can end one by rolling back either side. The store repeats its own statements then. Your own transactions need the same care as always.
+
 ## Using it with the TypeScript packages
 
 The Rust and the TypeScript relays are interchangeable. For the same table they:
 
 - create the same SQL, character for character (`create_migration_sql` matches `createMigrationSql`);
 - store and read the same rows, with the same status codes (pending 0, processing 1, done 2, failed 3, dead 4);
-- claim rows with the same condition: only the oldest unfinished row of each aggregate, `FOR UPDATE SKIP LOCKED`, 60 second claim timeout;
+- claim rows with the same condition: only the oldest unfinished row of each aggregate, 60 second claim timeout;
 - send the same Kafka message: key (`key`, else `aggregate_id`), value bytes, headers and partition (`murmur2_random`);
 - use the same retry defaults: 5 attempts, exponential from 200 ms up to 30 s, full jitter;
 - add the same dead-letter headers, with the exceptions below.
 
 You can run a relay of each kind on one table at the same time. A row that failed under one relay can be finished by the other, and it keeps its attempt count and its place in the aggregate.
 
-This is tested. The [`interop/`](./interop) tests run the compiled Rust example next to the published npm packages (`@eventferry/core`, `@eventferry/postgres`, `@eventferry/kafka`, at the versions pinned in `interop/package.json`) on one Postgres and one Redpanda. They check the same SQL, the same rows, the same Kafka messages (key, value bytes, headers, partition) and the same dead-letter headers. They let both relays drain one table at once with no loss, duplicate or reordering. They show that a row which failed under one relay is finished by the other, keeping its retry state and its place in the aggregate, and that a claim older than 60 seconds is taken over. A row whose dead-letter copy cannot be sent stays in the outbox, retried after at most 30 seconds. The retry defaults and the other behavior listed above come from the code and its own tests. CI runs the interop tests on every change.
+This is tested. The [`interop/`](./interop) tests run the compiled Rust example next to the published npm packages (`@eventferry/core`, `@eventferry/postgres`, `@eventferry/mysql`, `@eventferry/kafka`, at the versions pinned in `interop/package.json`) on Postgres, MySQL, MariaDB and Redpanda. They check the same SQL, the same rows, the same Kafka messages (key, value bytes, headers, partition) and, on Postgres, the same dead-letter headers. They let both relays drain one table at once with no loss, duplicate or reordering. They show that a row which failed under one relay is finished by the other, keeping its retry state and its place in the aggregate, and that a claim older than 60 seconds is taken over. A row whose dead-letter copy cannot be sent stays in the outbox, retried after at most 30 seconds. The retry defaults and the other behavior listed above come from the code and its own tests. CI runs the interop tests on every change.
 
-Two things to keep in mind:
+Three things to keep in mind:
 
+- On MySQL and MariaDB, the TypeScript relay (`@eventferry/mysql` 3.5.0) can claim two events of one aggregate at once while your service writes, and they can then arrive in the wrong order. MariaDB is hit much more often; on MySQL it takes a long backlog. This happens without the Rust relay too. The Rust relay does not do it, so run only Rust relays there if the order matters.
 - Give every running instance its own `transactional_id`, TypeScript instances included. See [Delivery](#delivery).
 - In a row you wrote by hand, a header value that is not a string is sent as its JSON text. `{"retry": 3}` goes out as `"3"`.
 
@@ -243,7 +285,7 @@ Five differences are deliberate:
 4. **Header order** is not part of the contract. Rust writes headers in alphabetical order.
 5. **JSON deeper than 128 levels, and numbers that do not fit an `f64`** (such as `1e400`), cannot be decoded. That row is logged and marked `dead` without a dead-letter copy. The rest of its batch goes on. The log names the row id and the table, never the payload.
 
-Three smaller ones change no message: `purge_done` treats `max_rows` as an exact limit, while TypeScript stops after the statement that reaches it; the dead-letter copies of a batch go out together instead of one by one; and records put back after a fence are due after 1 second instead of at once.
+Four smaller ones change no message: on MySQL and MariaDB the claim finds rows without a lock and then locks just those, so that it does not deadlock with your transactions; `purge_done` treats `max_rows` as an exact limit, while TypeScript stops after the statement that reaches it; the dead-letter copies of a batch go out together instead of one by one; and records put back after a fence are due after 1 second instead of at once.
 
 ## Delivery
 
@@ -340,9 +382,9 @@ How the options of the TypeScript `KafkaPublisher` map to librdkafka keys, and w
 | `ssl.ca`, `ssl.cert`, `ssl.key`, `ssl.passphrase` | `ssl.ca.pem`, `ssl.certificate.pem`, `ssl.key.pem`, `ssl.key.password` | none. Pass the PEM text. |
 | `ssl.servername` | none | not available |
 | `sasl` (`plain`, `scram-sha-256`, `scram-sha-512`) | `sasl.mechanism` (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`), `sasl.username`, `sasl.password` | none. `security.protocol` is `sasl_plaintext` or `sasl_ssl`. |
-| `sasl` (`oauthbearer`) | none | not in 0.1.0 |
+| `sasl` (`oauthbearer`) | none | not available yet |
 | `rawProducerConfig` | any key | `KafkaConfig::set` |
-| `onStats`, `statsIntervalMs` | none | not in 0.1.0 |
+| `onStats`, `statsIntervalMs` | none | not available yet |
 
 TypeScript options without a row: `logger`, `hooks` and `tracer` have counterparts under other names. The publisher and the relay log through the `tracing` crate, and the publisher opens spans with it; `RelayHooks` on the `Relay` reports publishes, failures and dead records to your code. The publisher hooks `onConnect`, `onDisconnect`, `onTransactionAbort` and `onProducerFenced` have no counterpart. `driver`, `customDriver`, `customPartitioner`, `rawKafkaJsProducerConfig`, `validateTopicsOnConnect` and `admin()` do not exist here: there is one driver, and topic management is planned. `connect_timeout` is a field only Rust has: it limits reaching a broker, taking over the transactional id and committing or aborting a transaction, and defaults to 10 seconds.
 
@@ -372,7 +414,7 @@ eventferry has no Kafka consumer. Bring your own, such as `rdkafka`'s `StreamCon
 
 ### OpenTelemetry
 
-`PostgresStore::trace_injector` takes a closure that runs on every `enqueue` and may add headers, such as `traceparent`, from the current trace context. The relay passes them on to Kafka with the rest. The publisher opens a `tracing` span named `publish` for each batch, with `otel.name`, `otel.kind` and `messaging.*` fields. With the `tracing-opentelemetry` layer installed, that span becomes an OpenTelemetry span.
+`trace_injector`, on either store, takes a closure that runs on every `enqueue` and may add headers, such as `traceparent`, from the current trace context. The relay passes them on to Kafka with the rest. The publisher opens a `tracing` span named `publish` for each batch, with `otel.name`, `otel.kind` and `messaging.*` fields. With the `tracing-opentelemetry` layer installed, that span becomes an OpenTelemetry span.
 
 ## License
 

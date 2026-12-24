@@ -14,7 +14,7 @@ include = ["/src/**", "/examples/orders.rs", "/README.md", "/CHANGELOG.md", "/LI
 [features]
 default = []
 postgres = ["dep:sqlx", "sqlx/postgres"]
-mysql = ["dep:sqlx", "sqlx/mysql"]
+mysql = ["dep:sqlx", "sqlx/mysql", "dep:uuid"]
 kafka = ["dep:rdkafka"]
 kafka-ssl = ["kafka", "rdkafka/ssl"]
 kafka-ssl-vendored = ["kafka", "rdkafka/ssl-vendored"]
@@ -31,10 +31,11 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
 rdkafka = { version = "0.40", optional = true }
 sqlx = { version = "0.9", optional = true, default-features = false, features = ["runtime-tokio", "chrono"] }
+uuid = { version = "1", optional = true, features = ["v4"] }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
-testcontainers-modules = { version = "0.16", features = ["postgres", "kafka"] }
+testcontainers-modules = { version = "0.16", features = ["postgres", "kafka", "mysql", "mariadb"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tracing-subscriber = "0.3"
 

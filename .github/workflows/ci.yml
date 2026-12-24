@@ -22,6 +22,7 @@ jobs:
       - run: cargo test --lib
       - run: cargo check --no-default-features
       - run: cargo check --features postgres
+      - run: cargo check --features mysql
       - run: cargo check --features kafka
       - run: cargo doc --all-features --no-deps
         env:
@@ -37,7 +38,7 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Docker is preinstalled on GitHub-hosted ubuntu runners.
@@ -47,7 +48,7 @@ jobs:
   # drifts from the Rust behavior fails here (Dependabot opens the PR that triggers it).
   interop:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       EVENTFERRY_INTEROP_BIN: ${{ github.workspace }}/target/debug/examples/interop
@@ -58,6 +59,6 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: interop/package-lock.json
-      - run: cargo build --example interop --features postgres,kafka
+      - run: cargo build --example interop --features postgres,mysql,kafka
       - run: npm --prefix interop ci
       - run: npm --prefix interop test

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { Kafka, logLevel } from "kafkajs";
 import { Pool } from "pg";
 
@@ -18,11 +19,9 @@ export function brokers(): string[] {
   return [b.includes("://") ? b.split("://")[1]! : b];
 }
 
-let seq = 0;
-/** Unique identifier so shared-container tests never collide on table/topic/group. */
+/** Unique identifier, so that test files running side by side never share a table, topic or group. */
 export function uniqueName(prefix: string): string {
-  seq += 1;
-  return `${prefix}_${Date.now().toString(36)}_${seq}`;
+  return `${prefix}_${randomBytes(6).toString("hex")}`;
 }
 
 /** Pre-create a topic (Redpanda does not auto-create on produce here). */
@@ -98,3 +97,58 @@ export async function collectMessages(
   }
   return out;
 }
+
+/** A fixed, valid UUID per index, so that two tables hold the same message ids. */
+export function uuid(n: number): string {
+  return `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
+}
+
+/** What must be equal about the messages of two topics, by message id. */
+export function byMessageId(messages: ConsumedMessage[]): Record<string, unknown> {
+  return Object.fromEntries(
+    messages.map((m) => [
+      m.headers["message-id"],
+      {
+        key: m.key,
+        value: m.value.toString("utf8"),
+        valueHex: m.value.toString("hex"),
+        headers: m.headers,
+        partition: m.partition,
+      },
+    ]),
+  );
+}
+
+/**
+ * Payloads as raw JSON text, so that each side parses and writes a number exactly as it was stored.
+ * Left out on purpose: integers beyond +-(2^53 - 1). Rust keeps them exact, TypeScript rounds them
+ * to a double; that difference is deliberate. `1e400` is left out as well (JavaScript reads
+ * Infinity, Rust dead-letters the row), and so is `\u0000`, which jsonb refuses.
+ */
+export const CORPUS = [
+  '{"b":1.0,"a":2}',
+  "-0",
+  "1e21",
+  "1e20",
+  "1e-7",
+  "0.000001",
+  "123456789.123456789",
+  "51.248178375505404",
+  "31.245270191439438",
+  "5e-324",
+  "1.7976931348623157e308",
+  "9007199254740991",
+  "-9007199254740991",
+  "-1",
+  "-123456789012",
+  '{"b":1,"10":2,"2":3,"01":4,"4294967294":5,"4294967295":6,"-1":7}',
+  '{"0":{"1":{"2":"x","b":1}},"a":{"10":1,"9":2,"x":[{"7":1,"3":2}]}}',
+  '{"a":1,"a":2}',
+  "{}",
+  '{"ключ":1,"キー":{"ü":[1]},"a":2,"ş":"😀"}',
+  '"\\u001f\\u007f\\u2028/ş😀"',
+  '[null,true,false,"",{},[]]',
+  "null",
+  "true",
+  '{"a":[1.50,{"z":1,"b":2}]}',
+];

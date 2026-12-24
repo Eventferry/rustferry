@@ -3,11 +3,11 @@
 All notable changes to this crate are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-24
 
 ### Added
 
-- MySQL 8.0.1+ and MariaDB 10.6+ (`mysql` feature): `MysqlStore` with transactional `enqueue`, claims, acknowledgements and `purge_done`; the SQL for the table and the retention index, identical to the TypeScript output. Relays of both kinds can share one table, with a note on MariaDB in the README.
+- MySQL 8.0.1+ and MariaDB 10.6+ (`mysql` feature): `MysqlStore` with transactional `enqueue`, claims, acknowledgements and `purge_done`; the SQL for the table and the retention index, identical to the TypeScript output. Relays of both kinds can share one table; use `@eventferry/mysql` 3.5.1 or later next to it, because older versions can break the order inside an aggregate.
 - The cross-tests in `interop/` also run on MySQL and MariaDB.
 
 ## [0.1.0] - 2026-12-24

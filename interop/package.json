@@ -2,7 +2,7 @@
   "name": "eventferry-interop",
   "version": "0.0.0",
   "private": true,
-  "description": "Runs the eventferry Rust crate and the published @eventferry/* npm packages side by side on one Postgres, MySQL or MariaDB table and Kafka topics",
+  "description": "Runs the eventferry Rust crate and the published @eventferry/* npm packages side by side on one Postgres, MySQL, MariaDB or SQL Server table and Kafka topics",
   "type": "module",
   "scripts": {
     "test": "vitest run",
@@ -12,15 +12,18 @@
   "dependencies": {
     "@eventferry/core": "3.5.0",
     "@eventferry/kafka": "3.6.0",
+    "@eventferry/mssql": "1.2.7",
     "@eventferry/mysql": "3.5.1",
     "@eventferry/postgres": "3.4.0"
   },
   "devDependencies": {
     "@testcontainers/postgresql": "^12.2.3",
     "@testcontainers/redpanda": "^12.2.3",
+    "@types/mssql": "^12.3.2",
     "@types/node": "^22.10.2",
     "@types/pg": "^8.23.1",
     "kafkajs": "^2.2.4",
+    "mssql": "^12.8.9",
     "mysql2": "^3.27.0",
     "pg": "^8.23.1",
     "testcontainers": "^12.2.3",

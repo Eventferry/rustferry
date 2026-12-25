@@ -10,8 +10,9 @@
 //! `relay` also ends, after finishing its batch, on SIGINT. Its last stdout line is
 //! `{"published":[<record ids>]}`; what the relay logs goes to stderr.
 //!
-//! Connection settings come from `DATABASE_URL`, whose scheme (`postgres` or `mysql`) selects the
-//! store, and `KAFKA_BROKERS`. A message line uses the field names of the TypeScript
+//! Connection settings come from `DATABASE_URL` and `KAFKA_BROKERS`. The scheme of the first
+//! (`postgres` or `mysql`) selects the store; for SQL Server it is a connection string that begins
+//! with `Server=`, and `<table>` may be `<schema>.<table>`. A message line uses the field names of the TypeScript
 //! `OutboxMessageInput`: `topic`, `aggregateType`, `aggregateId`, `payload` and optionally `key`,
 //! `headers`, `messageId`, `traceId`.
 
@@ -21,11 +22,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eventferry::kafka::{KafkaConfig, KafkaPublisher};
+use eventferry::mssql::{self, MssqlStore};
 use eventferry::mysql::{self, MysqlStore};
 use eventferry::postgres::{self, PostgresStore};
 use eventferry::{BoxError, OutboxMessage, OutboxRecord, OutboxStore, Relay, RelayHooks};
 use serde::Deserialize;
 use sqlx::{MySqlPool, PgPool};
+use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+const USAGE: &str = "usage: interop ddl <table> [migration|notify|retention] | enqueue <table> | claim <table> | relay <table> <dlq-topic>";
 
 /// Channel of the `notify` DDL; the tests compare it with the TypeScript function's output.
 const NOTIFY_CHANNEL: &str = "orders_channel";
@@ -93,7 +98,11 @@ async fn main() -> Result<(), BoxError> {
     let url = env("DATABASE_URL")?;
     let is_mysql = url.starts_with("mysql://");
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if url.starts_with("Server=") {
+        return sql_server(&url, &args).await;
+    }
+    match args[..] {
         ["ddl", table] | ["ddl", table, "migration"] if is_mysql => {
             print!("{}", mysql::create_migration_sql(table)?);
         }
@@ -107,7 +116,10 @@ async fn main() -> Result<(), BoxError> {
             print!("{}", postgres::create_retention_index_sql(table)?);
         }
         ["ddl", table, "notify"] if !is_mysql => {
-            print!("{}", postgres::create_notify_trigger_sql(table, NOTIFY_CHANNEL)?);
+            print!(
+                "{}",
+                postgres::create_notify_trigger_sql(table, NOTIFY_CHANNEL)?
+            );
         }
         // One transaction for all lines, as a business transaction would write them.
         ["enqueue", table] => with_store!(url, table, |pool, store| {
@@ -139,7 +151,64 @@ async fn main() -> Result<(), BoxError> {
             };
             relay(store, dlq_topic, drained).await?;
         }),
-        _ => return Err("usage: interop ddl <table> [migration|notify|retention] | enqueue <table> | claim <table> | relay <table> <dlq-topic>".into()),
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+type SqlServerClient = tiberius::Client<Compat<tokio::net::TcpStream>>;
+
+/// The same commands for SQL Server, whose driver has neither pools nor transaction types.
+async fn sql_server(url: &str, args: &[&str]) -> Result<(), BoxError> {
+    let config = tiberius::Config::from_ado_string(url)?;
+    let connect = async || -> Result<SqlServerClient, BoxError> {
+        let tcp = tokio::net::TcpStream::connect(config.get_addr()).await?;
+        tcp.set_nodelay(true)?;
+        Ok(SqlServerClient::connect(config.clone(), tcp.compat_write()).await?)
+    };
+    let (&command, &name) = args.first().zip(args.get(1)).ok_or(USAGE)?;
+    let (schema, table) = name.split_once('.').unwrap_or(("dbo", name));
+    let store = MssqlStore::new(config.clone())
+        .schema(schema)?
+        .table(table)?;
+    match (command, &args[2..]) {
+        ("ddl", [] | ["migration"]) => {
+            print!("{}", mssql::create_migration_sql(table, schema)?);
+        }
+        ("ddl", ["retention"]) => {
+            print!("{}", mssql::create_retention_index_sql(table, schema)?);
+        }
+        ("enqueue", []) => {
+            let mut client = connect().await?;
+            client.begin_transaction().await?;
+            for message in messages()? {
+                store.enqueue(&mut client, message).await?;
+            }
+            client.commit_transaction().await?;
+        }
+        ("claim", []) => {
+            let claimed = store.claim_batch(1_000).await?;
+            let ids: Vec<i64> = claimed.iter().map(|record| record.id).collect();
+            println!("{}", serde_json::json!(ids));
+        }
+        ("relay", [dlq_topic]) => {
+            let unfinished =
+                format!("SELECT COUNT(*) FROM [{schema}].[{table}] WHERE status IN (0, 1, 3)");
+            let mut client = connect().await?;
+            let drained = async move {
+                loop {
+                    let answer = client.simple_query(unfinished.as_str()).await;
+                    let row = answer.expect("count unfinished rows").into_row().await;
+                    let open: Option<i32> = row.expect("the answer").and_then(|row| row.get(0));
+                    if open == Some(0) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            relay(store, dlq_topic, drained).await?;
+        }
+        _ => return Err(USAGE.into()),
     }
     Ok(())
 }

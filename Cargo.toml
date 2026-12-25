@@ -48,7 +48,7 @@ required-features = ["postgres", "kafka"]
 
 [[example]]
 name = "interop"
-required-features = ["postgres", "mysql", "kafka"]
+required-features = ["postgres", "mysql", "mssql", "kafka"]
 
 [package.metadata.docs.rs]
 features = ["postgres", "mysql", "kafka"]

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use eventferry::kafka::{KafkaAdmin, KafkaConfig, KafkaPublisher, TopicSpec};
 use eventferry::{PublishableMessage, Publisher};
 use futures_util::future::join_all;
-use kf::TestKafka;
+use kf::{AclOperation, TestKafka};
 
 fn message(topic: &str) -> [PublishableMessage; 1] {
     [kf::publishable(1, topic, "k", b"v", &[])]
@@ -64,8 +64,8 @@ async fn connect_names_every_missing_topic() {
     publisher.disconnect().await.unwrap();
 }
 
-// A broker lists a new topic a moment after it was created, longer under load. Here that moment is
-// made visible by creating the topic late.
+// A broker lists a new topic a moment after it was created, longer under load. Here the topic is
+// created only once the publisher is connecting, and well before it gives up.
 #[tokio::test]
 async fn connect_waits_a_moment_for_a_topic_that_is_not_listed_yet() {
     let kafka = TestKafka::start().await;
@@ -75,7 +75,7 @@ async fn connect_waits_a_moment_for_a_topic_that_is_not_listed_yet() {
     let publisher = KafkaPublisher::new(config);
 
     let create = async {
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         kafka.create_topic(&topic, 1, &[]).await;
     };
     let (connected, ()) = tokio::join!(publisher.connect(), create);
@@ -234,6 +234,50 @@ async fn an_unreachable_broker_is_named_after_the_connect_timeout() {
         .await;
     let error = result.unwrap_err().to_string();
     assert!(error.contains("127.0.0.1:1 within 300ms"), "{error}");
+    assert!(has_reason(&error), "{error}");
+}
+
+/// Whether the error passes on what librdkafka said, such as a refused login.
+fn has_reason(error: &str) -> bool {
+    let reason = error.split("last error: ").nth(1);
+    reason.is_some_and(|reason| !reason.is_empty())
+}
+
+#[tokio::test]
+async fn a_topic_named_twice_gets_the_larger_partition_count() {
+    let kafka = TestKafka::start().await;
+    let [new, existing] = ["new", "existing"].map(TestKafka::unique_topic);
+    kafka.create_topic(&existing, 1, &[]).await;
+    let topics = [&new, &existing].into_iter().flat_map(|topic| {
+        [2, 4, 3].map(|count| TopicSpec::new(topic).partitions(count).grow_partitions())
+    });
+    let admin = KafkaAdmin::new(config(&kafka));
+    admin.ensure_topics(topics).await.unwrap();
+    assert_eq!(kafka.partitions(&new), Some(4));
+    assert_eq!(kafka.partitions(&existing), Some(4));
+}
+
+#[tokio::test]
+async fn a_hidden_topic_is_an_error_and_not_a_success() {
+    let kafka = TestKafka::start_with_acls().await;
+    let topic = TestKafka::unique_topic("hidden");
+    kafka.create_topic(&topic, 2, &[]).await;
+    kafka
+        .deny(&topic, AclOperation::RD_KAFKA_ACL_OPERATION_DESCRIBE)
+        .await;
+    let mut config = config(&kafka);
+    config.connect_timeout = Duration::from_secs(1);
+    config.validate_topics = vec![topic.clone()];
+
+    let spec = TopicSpec::new(&topic).partitions(5).grow_partitions();
+    let ensured = KafkaAdmin::new(config.clone()).ensure_topics([spec]).await;
+    let connected = KafkaPublisher::new(config).connect().await;
+
+    for result in [ensured, connected] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&topic), "{error}");
+        assert!(error.contains("hidden from this client"), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -275,5 +319,20 @@ async fn health_check_keeps_to_its_own_timeout() {
     let error = result.unwrap_err().to_string();
     assert!(started.elapsed() < Duration::from_secs(2), "{error}");
     assert!(error.contains("127.0.0.1:1 within 300ms"), "{error}");
+    assert!(has_reason(&error), "{error}");
     assert!(!error.contains("hunter2"), "{error}");
+}
+
+// Closing a client takes about 100 ms, and as long as a host name lookup if one is under way.
+#[tokio::test]
+async fn health_check_answers_before_its_client_is_closed() {
+    let kafka = TestKafka::start().await;
+    let admin = KafkaAdmin::new(config(&kafka));
+    let mut shortest = Duration::MAX;
+    for _ in 0..5 {
+        let started = Instant::now();
+        let latency = admin.health_check(Duration::from_secs(10)).await.unwrap();
+        shortest = shortest.min(started.elapsed() - latency);
+    }
+    assert!(shortest < Duration::from_millis(50), "{shortest:?}");
 }

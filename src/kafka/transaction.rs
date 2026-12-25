@@ -6,7 +6,8 @@ use rdkafka::producer::Producer;
 use tokio::time::Duration;
 
 use super::classify::to_publish_error;
-use super::publisher::{Client, enqueue};
+use super::client::Client;
+use super::publisher::enqueue;
 use crate::{PublishError, PublishableMessage};
 
 /// Runs a transaction call, which blocks, on a blocking thread.

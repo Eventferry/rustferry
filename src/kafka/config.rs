@@ -105,6 +105,17 @@ impl KafkaConfig {
         self.properties.values().map(String::as_str)
     }
 
+    /// The settings for a client that sends no messages. It asks for no producer id, which would take
+    /// rights of its own, and leaves the transactional id alone.
+    pub(crate) fn without_producing(&self) -> Self {
+        let mut config = self.clone();
+        config.transactional_id = None;
+        for key in ["transactional.id", "enable.gapless.guarantee"] {
+            config.properties.remove(key);
+        }
+        config.set("enable.idempotence", "false")
+    }
+
     pub(crate) fn properties(&self) -> BTreeMap<String, String> {
         let mut p: BTreeMap<String, String> = [
             ("bootstrap.servers", self.brokers.join(",")),
@@ -206,6 +217,18 @@ mod tests {
             .set("transactional.id", "raw-0")
             .properties();
         assert_eq!(p["transactional.id"], "raw-0");
+    }
+
+    #[test]
+    fn a_client_that_sends_nothing_asks_for_no_producer_id() {
+        let mut config = KafkaConfig::new(["a:9092"]).set("sasl.username", "me");
+        config.transactional_id = Some("orders-0".into());
+        for config in [config.clone(), config.set("transactional.id", "raw-0")] {
+            let p = config.without_producing().properties();
+            assert!(!p.contains_key("transactional.id"));
+            assert_eq!(p["enable.idempotence"], "false");
+            assert_eq!(p["sasl.username"], "me");
+        }
     }
 
     #[test]

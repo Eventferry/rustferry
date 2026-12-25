@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rdkafka::client::{Client, ClientContext};
+use rdkafka::client::ClientContext;
 use rdkafka::config::{ClientConfig, FromClientConfigAndContext};
 use rdkafka::error::{KafkaError, KafkaResult};
+use rdkafka::producer::{FutureProducer, Producer};
 use rdkafka::types::RDKafkaConfRes;
 
 use super::KafkaConfig;
@@ -26,6 +27,10 @@ impl ClientContext for Context {
         }
     }
 }
+
+/// The client of the publisher, and the one that `KafkaAdmin` connects with: rdkafka's `AdminClient`
+/// never hands librdkafka's errors to its [`Context`], so it could not say why it reached no broker.
+pub(super) type Client = FutureProducer<Context>;
 
 /// Builds a client from the settings. `context` forgets the errors of the client before it.
 pub(super) fn create<T>(config: &KafkaConfig, context: &Context) -> Result<T, BoxError>
@@ -63,12 +68,21 @@ fn property_error(config: &KafkaConfig, error: KafkaError) -> BoxError {
     }
 }
 
-/// The error of a client that found no broker: where it looked, for how long, and why not.
-pub(super) fn unreachable_error(
+/// Waits until a broker has answered. Blocks.
+pub(super) fn reach(
+    client: &Client,
     config: &KafkaConfig,
     context: &Context,
-    waited: Duration,
-) -> BoxError {
+    limit: Duration,
+) -> Result<(), BoxError> {
+    match client.client().fetch_cluster_id(limit) {
+        Some(_) => Ok(()),
+        None => Err(unreachable_error(config, context, limit)),
+    }
+}
+
+/// The error of a client that found no broker: where it looked, for how long, and why not.
+fn unreachable_error(config: &KafkaConfig, context: &Context, waited: Duration) -> BoxError {
     let properties = config.properties();
     let brokers = properties
         .get("bootstrap.servers")
@@ -84,34 +98,30 @@ pub(super) fn unreachable_error(
     format!("no Kafka broker reachable at {brokers} within {waited:?}{reason}").into()
 }
 
-/// The topics this client may see, with their partition counts.
-///
+/// The topics a client may see, with their partition counts.
+pub(super) type Topics = BTreeMap<String, usize>;
+
 /// Always the whole list: a broker that creates topics by itself creates one it is asked for by name.
-pub(super) fn partition_counts<C: ClientContext>(
-    client: &Client<C>,
-    limit: Duration,
-) -> KafkaResult<BTreeMap<String, usize>> {
-    let metadata = client.fetch_metadata(None, limit)?;
+pub(super) fn list_topics(client: &Client, limit: Duration) -> KafkaResult<Topics> {
+    let metadata = client.client().fetch_metadata(None, limit)?;
     let topics = metadata.topics().iter();
     Ok(topics
         .map(|t| (t.name().to_owned(), t.partitions().len()))
         .collect())
 }
 
-/// How long a broker may take to list what the controller has created or grown.
-const LISTING_LAG: Duration = Duration::from_secs(2);
-
-/// [`partition_counts`] once `ready` accepts them, or as they are after [`LISTING_LAG`]. Blocks.
-pub(super) fn settled_partition_counts<C: ClientContext>(
-    client: &Client<C>,
-    limit: Duration,
-    ready: impl Fn(&BTreeMap<String, usize>) -> bool,
-) -> KafkaResult<BTreeMap<String, usize>> {
+/// Calls `list` until `ready` accepts the topics, for at most `patience`, and returns the last ones.
+/// A broker lists a change a moment after the controller has made it, later under load. Blocks.
+pub(super) fn settle(
+    patience: Duration,
+    list: impl Fn() -> KafkaResult<Topics>,
+    ready: impl Fn(&Topics) -> bool,
+) -> KafkaResult<Topics> {
     let started = Instant::now();
     loop {
-        let counts = partition_counts(client, limit)?;
-        if ready(&counts) || started.elapsed() >= LISTING_LAG {
-            return Ok(counts);
+        let topics = list()?;
+        if ready(&topics) || started.elapsed() >= patience {
+            return Ok(topics);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -129,6 +139,26 @@ fn redact<'a>(text: &str, values: impl Iterator<Item = &'a str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn settle_looks_again_until_the_change_is_listed_or_its_patience_ends() {
+        let looks = Cell::new(0);
+        // Listed from the third look on.
+        let list = || {
+            looks.set(looks.get() + 1);
+            let listed = (looks.get() >= 3).then(|| ("orders".to_owned(), 1));
+            Ok(listed.into_iter().collect())
+        };
+        let ready = |topics: &Topics| topics.contains_key("orders");
+
+        assert!(settle(Duration::ZERO, list, ready).unwrap().is_empty());
+        assert_eq!(looks.get(), 1);
+        assert!(ready(
+            &settle(Duration::from_secs(60), list, ready).unwrap()
+        ));
+        assert_eq!(looks.get(), 3);
+    }
 
     #[test]
     fn redact_hides_configured_values_only() {

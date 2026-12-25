@@ -122,7 +122,8 @@ impl TestKafka {
             .expect("admin client")
     }
 
-    /// Creates a topic through the admin client and fails the test if the broker refuses.
+    /// Creates a topic through the admin client and fails the test if the broker refuses. Returns once
+    /// the topic is listed, which can take a moment.
     pub async fn create_topic(&self, name: &str, partitions: i32, configs: &[(&str, &str)]) {
         let admin = self.admin();
         let mut topic = NewTopic::new(name, partitions, TopicReplication::Fixed(1));
@@ -135,6 +136,17 @@ impl TestKafka {
             .expect("create topic request");
         for result in results {
             result.unwrap_or_else(|(topic, code)| panic!("creating {topic} failed: {code}"));
+        }
+        self.wait_until(name, |partitions| partitions.is_some())
+            .await;
+    }
+
+    /// Returns once `done` accepts the partition count of `topic`, see [`partitions`](Self::partitions).
+    async fn wait_until(&self, topic: &str, done: impl Fn(Option<usize>) -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done(self.partitions(topic)) {
+            assert!(Instant::now() < end, "the topic list lags for {topic}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -158,11 +170,8 @@ impl TestKafka {
         for result in results {
             result.unwrap_or_else(|(topic, code)| panic!("deleting {topic} failed: {code}"));
         }
-        let end = Instant::now() + Duration::from_secs(10);
-        while self.partitions(topic).is_some() {
-            assert!(Instant::now() < end, "{topic} is still listed after 10 s");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        self.wait_until(topic, |partitions| partitions.is_none())
+            .await;
     }
 
     /// The value of a topic setting, as the broker sees it.

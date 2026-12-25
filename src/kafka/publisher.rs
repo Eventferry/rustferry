@@ -5,19 +5,20 @@ use std::sync::Arc;
 
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::message::{Header, OwnedHeaders};
-use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
+use rdkafka::producer::{FutureRecord, Producer};
 use tokio::time::{Duration, Instant};
 use tracing::Instrument;
 
 use super::KafkaConfig;
 use super::classify::to_publish_error;
-use super::client::{Context, create, settled_partition_counts, unreachable_error};
+use super::client::{Client, Context, create, list_topics, reach, settle};
 use super::transaction::send_in_transaction;
 use crate::{
     BoxError, PublishError, PublishErrorKind, PublishResult, PublishableMessage, Publisher,
 };
 
-pub(super) type Client = FutureProducer<Context>;
+/// How long the check at connect waits for a topic that is not listed, before it calls it missing.
+const LISTING_LAG: Duration = Duration::from_secs(2);
 
 /// The producer, and whether the next `publish` has to replace it.
 ///
@@ -87,18 +88,18 @@ impl KafkaPublisher {
     async fn open(&self, required: &[String]) -> Result<Slot, BoxError> {
         let turn = self.opening.clone().lock_owned().await;
         let producer: Client = create(&self.config, &self.context)?;
-        let (transactional, limit) = (self.transactional, self.config.connect_timeout);
-        let mut missing = required.to_vec();
-        let slot = tokio::task::spawn_blocking(move || {
+        let (config, context) = (self.config.clone(), self.context.clone());
+        let (transactional, mut missing) = (self.transactional, required.to_vec());
+        tokio::task::spawn_blocking(move || {
             // Dropped in reverse order: a client that failed is closed before the turn ends, so
             // that nothing it still tries can reach the broker later.
             let _turn = turn;
             let producer = producer;
-            if producer.client().fetch_cluster_id(limit).is_none() {
-                return Ok(None);
-            }
+            let limit = config.connect_timeout;
+            reach(&producer, &config, &context, limit)?;
             if !missing.is_empty() {
-                let topics = settled_partition_counts(producer.client(), limit, |topics| {
+                let list = || list_topics(&producer, limit);
+                let topics = settle(LISTING_LAG, list, |topics| {
                     missing.iter().all(|topic| topics.contains_key(topic))
                 })?;
                 missing.retain(|topic| !topics.contains_key(topic));
@@ -111,13 +112,12 @@ impl KafkaPublisher {
             if transactional {
                 producer.init_transactions(limit)?;
             }
-            Ok::<_, BoxError>(Some(Slot {
+            Ok(Slot {
                 producer: Some(producer),
                 broken: false,
-            }))
+            })
         })
-        .await??;
-        slot.ok_or_else(|| unreachable_error(&self.config, &self.context, limit))
+        .await?
     }
 
     /// Closes the producer and connects a new one. If that fails the next `publish` tries again.

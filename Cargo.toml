@@ -15,6 +15,7 @@ include = ["/src/**", "/examples/orders.rs", "/README.md", "/CHANGELOG.md", "/LI
 default = []
 postgres = ["dep:sqlx", "sqlx/postgres"]
 mysql = ["dep:sqlx", "sqlx/mysql", "dep:uuid"]
+mssql = ["dep:tiberius", "dep:tokio-util", "dep:uuid", "tokio/net", "futures-util/io"]
 kafka = ["dep:rdkafka"]
 kafka-ssl = ["kafka", "rdkafka/ssl"]
 kafka-ssl-vendored = ["kafka", "rdkafka/ssl-vendored"]
@@ -31,6 +32,8 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
 rdkafka = { version = "0.40", optional = true }
 sqlx = { version = "0.9", optional = true, default-features = false, features = ["runtime-tokio", "chrono"] }
+tiberius = { version = "0.13", optional = true, default-features = false, features = ["tds73", "chrono"] }
+tokio-util = { version = "0.7", optional = true, features = ["compat"] }
 uuid = { version = "1", optional = true, features = ["v4"] }
 
 [dev-dependencies]

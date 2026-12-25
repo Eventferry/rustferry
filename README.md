@@ -400,7 +400,7 @@ The publisher never picks a partition itself. It sends every record with a key a
 
 ## Topics and health checks
 
-`KafkaAdmin` takes the same settings as the publisher and stays in your hands while the relay runs.
+Since 0.2.1. `KafkaAdmin` takes the same settings as the publisher and stays in your hands while the relay runs.
 
 ```rust,no_run
 use std::time::Duration;

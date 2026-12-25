@@ -1,4 +1,8 @@
-# Publishes the version in Cargo.toml to crates.io, then tags it. Run it by hand from `main`.
+# Runs on every push to `main` and does one of two things:
+#
+# - The version in Cargo.toml has a tag, so it is out: open or update the pull request for the next
+#   one, if CHANGELOG.md has entries under "Unreleased".
+# - It has no tag, because that pull request was just merged: publish it to crates.io, then tag it.
 #
 # It publishes without any secret, through Trusted Publishing: crates.io trusts this repository,
 # this file name and the `release` environment. Rename one of them and the crate's settings on
@@ -7,22 +11,22 @@
 # The `release` environment (repository settings) accepts only `main`. Without that limit, anyone
 # who can push a branch could publish from it.
 #
-# Version 0.1.0 was published and tagged by hand: crates.io needs an API token for a crate that
-# does not exist yet.
-#
 # If `publish` went through and `tag` failed, use "Re-run failed jobs" on that run: it runs only
-# `tag`, on the same commit. A new run would stop at `publish`, because the version exists.
+# `tag`, on the same commit. Any other run would try to publish again and fail, because the version
+# exists.
 #
-# Three jobs, each with only the permissions it needs: the one that runs the code of every
-# dependency (tests, dry run) can neither publish nor write to the repository.
+# Each job has only the permissions it needs: the one that runs the code of every dependency
+# (tests, dry run) can neither publish nor write to the repository.
 name: Release
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions: {}
 
-# One release at a time; a second run waits instead of racing the first.
+# One run at a time; a second one waits and then sees the tag of the first.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -31,35 +35,97 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  verify:
+  plan:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-tags: true # the check below reads the tags
 
-      - name: Read the version from Cargo.toml
-        id: version
+      - run: python3 -m unittest discover -s .github/scripts
+
+      - name: Is the version in Cargo.toml out already?
+        id: plan
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "eventferry") | .version')
           [ -n "$version" ] || { echo "::error::could not read the version of eventferry"; exit 1; }
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # Fails if GitHub cannot be asked, and prints nothing if there is no such tag.
+          tag=$(git ls-remote origin "refs/tags/v$version")
+          if [ -n "$tag" ]; then publish=false; else publish=true; fi
+          echo "version $version, publish: $publish"
+          { echo "version=$version"; echo "publish=$publish"; } >> "$GITHUB_OUTPUT"
 
-      - name: Stop if the tag exists already
+  pull-request:
+    needs: plan
+    if: needs.plan.outputs.publish == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # push the release branch
+      pull-requests: write # open the pull request
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the merge below needs the history of both branches
+
+      - name: Open or update the release pull request
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: release/next
         run: |
-          if git rev-parse --quiet --verify "refs/tags/v$VERSION" > /dev/null; then
-            echo "::error::the tag v$VERSION exists already; raise the version in Cargo.toml first"
-            exit 1
+          python3 .github/scripts/prepare_release.py > "$RUNNER_TEMP/release"
+          version=$(head -n 1 "$RUNNER_TEMP/release")
+          if [ -z "$version" ]; then
+            echo "Nothing to release: CHANGELOG.md has no entry under \"Unreleased\"."
+            exit 0
           fi
+
+          title="chore: release $version"
+          {
+            echo "Merging this publishes eventferry $version to crates.io, which cannot be undone."
+            echo
+            echo 'GitHub holds back the checks of a pull request that a workflow opened. Start them with "Approve workflows to run" below.'
+            echo
+            tail -n +2 "$RUNNER_TEMP/release"
+            echo
+            echo 'The `Release` workflow made this from the "Unreleased" part of the changelog and rebuilds it on every push to `main`. Change the changelog there, not here.'
+          } > "$RUNNER_TEMP/body.md"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --no-track -c "$BRANCH"
+          git commit -am "$title"
+          # Makes the old state of the branch a parent and keeps our files, so a plain push is enough.
+          if git rev-parse --quiet --verify "refs/remotes/origin/$BRANCH"; then
+            git merge -s ours -m "chore: replace the last release draft" "refs/remotes/origin/$BRANCH"
+          fi
+          git push origin "$BRANCH"
+
+          number=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[].number')
+          if [ -n "$number" ]; then
+            gh api --silent -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$number" -f title="$title" -F body=@"$RUNNER_TEMP/body.md"
+          else
+            gh pr create --head "$BRANCH" --base main --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+  verify:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Docker is preinstalled on GitHub-hosted ubuntu runners.
       - run: cargo test --locked --all-features
@@ -88,7 +154,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   tag:
-    needs: [verify, publish]
+    needs: [plan, publish]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -100,7 +166,7 @@ jobs:
       # Only after the publish succeeded, so a failed publish never leaves a tag behind.
       - name: Tag the published commit
         env:
-          VERSION: ${{ needs.verify.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           git tag "v$VERSION" "$GITHUB_SHA"
           git push origin "v$VERSION"

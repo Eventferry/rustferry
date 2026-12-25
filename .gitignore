@@ -1,5 +1,6 @@
 /target
 node_modules/
+__pycache__/
 
 # Local design docs and agent config (not published)
 docs/

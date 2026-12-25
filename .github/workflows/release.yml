@@ -3,6 +3,7 @@
 # - The version in Cargo.toml has a tag, so it is out: open or update the pull request for the next
 #   one, if CHANGELOG.md has entries under "Unreleased".
 # - It has no tag, because that pull request was just merged: publish it to crates.io, then tag it.
+#   Not if CHANGELOG.md does not fit the version; see `check` in prepare_release.py.
 #
 # It publishes without any secret, through Trusted Publishing: crates.io trusts this repository,
 # this file name and the `release` environment. Rename one of them and the crate's settings on
@@ -11,9 +12,9 @@
 # The `release` environment (repository settings) accepts only `main`. Without that limit, anyone
 # who can push a branch could publish from it.
 #
-# If `publish` went through and `tag` failed, use "Re-run failed jobs" on that run: it runs only
-# `tag`, on the same commit. Any other run would try to publish again and fail, because the version
-# exists.
+# If a release failed, use "Re-run failed jobs" on its own run, so that the same commit goes out.
+# After a failed `tag` that runs only `tag`. If `publish` fails because the version exists already,
+# crates.io has it and only the tag is missing: push it by hand, on the commit of that run.
 #
 # Each job has only the permissions it needs: the one that runs the code of every dependency
 # (tests, dry run) can neither publish nor write to the repository.
@@ -26,10 +27,12 @@ on:
 
 permissions: {}
 
-# One run at a time; a second one waits and then sees the tag of the first.
+# One run at a time, so that the next one sees the tag of the last. All others wait: by default a
+# newer run would cancel a waiting one, which could be a release.
 concurrency:
   group: release
   cancel-in-progress: false
+  queue: max
 
 env:
   CARGO_TERM_COLOR: always
@@ -58,7 +61,12 @@ jobs:
           [ -n "$version" ] || { echo "::error::could not read the version of eventferry"; exit 1; }
           # Fails if GitHub cannot be asked, and prints nothing if there is no such tag.
           tag=$(git ls-remote origin "refs/tags/v$version")
-          if [ -n "$tag" ]; then publish=false; else publish=true; fi
+          if [ -n "$tag" ]; then
+            publish=false
+          else
+            python3 .github/scripts/prepare_release.py check
+            publish=true
+          fi
           echo "version $version, publish: $publish"
           { echo "version=$version"; echo "publish=$publish"; } >> "$GITHUB_OUTPUT"
 
@@ -73,13 +81,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # the merge below needs the history of both branches
+          fetch-depth: 0 # the merge below needs both branches, the script the last tag
 
       - name: Open or update the release pull request
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: release/next
         run: |
+          # A run of an older commit, started again, would take newer work out of the release.
+          main=$(git ls-remote origin refs/heads/main)
+          if [ "${main%%[[:space:]]*}" != "$GITHUB_SHA" ]; then
+            echo "main has moved on; the run of its newest commit takes care of this."
+            exit 0
+          fi
+
           python3 .github/scripts/prepare_release.py > "$RUNNER_TEMP/release"
           version=$(head -n 1 "$RUNNER_TEMP/release")
           if [ -z "$version" ]; then
@@ -108,7 +123,9 @@ jobs:
           fi
           git push origin "$BRANCH"
 
-          number=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[].number')
+          # `--head` also finds a branch of that name in a fork: that is somebody else's work.
+          number=$(gh pr list --head "$BRANCH" --base main --state open --json number,isCrossRepository \
+            --jq '.[] | select(.isCrossRepository | not) | .number')
           if [ -n "$number" ]; then
             gh api --silent -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$number" -f title="$title" -F body=@"$RUNNER_TEMP/body.md"
           else

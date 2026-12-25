@@ -7,7 +7,7 @@ mod ms;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -54,6 +54,7 @@ both_databases!(
     ordering_holds_across_concurrent_relays,
     reaper_reclaims_a_stuck_row,
     retry_then_dead_then_dlq,
+    purge_done_removes_only_old_published_rows,
     dead_rows_are_never_revived,
     // what the kit does not cover
     an_open_business_transaction_blocks_no_relay,
@@ -75,6 +76,11 @@ both_databases!(
     an_undecodable_row_only_kills_itself,
     schema_mismatch_is_an_error_and_changes_no_row,
     empty_inputs_are_no_ops,
+    purge_stops_at_max_rows_and_ignores_a_zero_batch,
+    purge_reaches_back_ninety_days,
+    purge_waits_for_nobody,
+    a_connection_closed_by_the_server_is_replaced,
+    a_dropped_call_leaves_nothing_behind,
 );
 
 async fn setup(database: Database) -> (TestDb, Client, MssqlStore) {
@@ -225,8 +231,8 @@ async fn the_schema_is_used(database: Database) {
 // --- conformance kit -------------------------------------------------------
 
 impl ConformanceStore for MssqlStore {
-    async fn purge_done(&self, _older_than: Duration, _batch_size: u32) -> Result<u64, BoxError> {
-        Err("not written yet".into())
+    async fn purge_done(&self, older_than: Duration, batch_size: u32) -> Result<u64, BoxError> {
+        Ok(MssqlStore::purge_done(self, older_than, batch_size, None).await?)
     }
 }
 
@@ -318,6 +324,7 @@ conformance_tests!(
     ordering_holds_across_concurrent_relays,
     reaper_reclaims_a_stuck_row,
     retry_then_dead_then_dlq,
+    purge_done_removes_only_old_published_rows,
     dead_rows_are_never_revived,
 );
 
@@ -410,14 +417,17 @@ async fn a_record_never_passes_the_one_being_updated(database: Database) {
     );
     run(&mut client, &flip).await;
     let flips = format!(
-        "SET NOCOUNT ON; DECLARE @end DATETIME2 = DATEADD(SECOND, 5, SYSUTCDATETIME());
+        "SET NOCOUNT ON; DECLARE @end DATETIME2 = DATEADD(SECOND, 1, SYSUTCDATETIME());
          WHILE SYSUTCDATETIME() < @end BEGIN {flip} END"
     );
 
-    let updating = AtomicBool::new(true);
+    // Without the locked check in the claim, one of the first 20 claims takes a wrong row.
+    const CLAIMS: usize = 60;
+    let deadline = Instant::now() + Duration::from_secs(60);
     let claims = AtomicUsize::new(0);
+    let unfinished = || claims.load(Ordering::Relaxed) < CLAIMS && Instant::now() < deadline;
     let relay = async || {
-        while updating.load(Ordering::Relaxed) {
+        while unfinished() {
             let claimed = store.claim_batch(100).await.unwrap();
             let before = claims.fetch_add(1, Ordering::Relaxed);
             let ids: Vec<i64> = claimed.iter().map(|r| r.id).collect();
@@ -425,11 +435,11 @@ async fn a_record_never_passes_the_one_being_updated(database: Database) {
         }
     };
     tokio::join!(relay(), relay(), relay(), relay(), async {
-        run(&mut client, &flips).await;
-        updating.store(false, Ordering::Relaxed);
+        while unfinished() {
+            run(&mut client, &flips).await;
+        }
     });
-    let claims = claims.into_inner();
-    assert!(claims >= 20, "only {claims} claims: no real contention");
+    assert!(claims.into_inner() >= CLAIMS, "out of time");
 }
 
 async fn one_row_per_aggregate_while_writers_commit(database: Database) {
@@ -727,4 +737,129 @@ async fn empty_inputs_are_no_ops(database: Database) {
     store.mark_failed(999_999, now).await.unwrap();
     store.mark_dead(999_999).await.unwrap();
     store.requeue(999_999, now).await.unwrap();
+}
+
+async fn purge_stops_at_max_rows_and_ignores_a_zero_batch(database: Database) {
+    let (_db, mut client, store) = setup(database).await;
+    let events = (0..5).map(|i| event(&format!("o-{i}"), 1)).collect();
+    enqueue_all(&mut client, &store, events).await;
+    let claimed = store.claim_batch(10).await.unwrap();
+    let ids: Vec<i64> = claimed.iter().map(|r| r.id).collect();
+    store.mark_done(&ids).await.unwrap();
+    // `processed_at` has millisecond precision, and only strictly older rows go.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let purge = |batch, max| store.purge_done(Duration::ZERO, batch, max);
+    assert_eq!(purge(0, None).await.unwrap(), 0);
+    assert_eq!(purge(2, Some(3)).await.unwrap(), 3); // the last batch is cut to what remains
+    assert_eq!(purge(2, Some(0)).await.unwrap(), 0);
+    assert_eq!(purge(10, None).await.unwrap(), 2);
+}
+
+/// The milliseconds of 90 days do not fit the INT that DATEADD takes.
+async fn purge_reaches_back_ninety_days(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    enqueue_all(&mut client, &store, vec![event("old", 1), event("new", 1)]).await;
+    let finish = format!(
+        "UPDATE {} SET status = 2, processed_at = DATEADD(DAY,
+           CASE aggregate_id WHEN 'old' THEN -91 ELSE -89 END, SYSUTCDATETIME())",
+        db.table
+    );
+    run(&mut client, &finish).await;
+
+    let ninety_days = Duration::from_secs(90 * 24 * 3600);
+    assert_eq!(store.purge_done(ninety_days, 100, None).await.unwrap(), 1);
+    let state = row_state(&mut client, &db.table, "new").await;
+    assert_eq!(state.0, 2);
+}
+
+async fn purge_waits_for_nobody(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    let events = (0..10).map(|i| event(&format!("o-{i}"), 1)).collect();
+    enqueue_all(&mut client, &store, events).await;
+    run(
+        &mut client,
+        &format!(
+            "UPDATE {} SET status = 2, processed_at = '2020-01-01'",
+            db.table
+        ),
+    )
+    .await;
+    // One transaction has written an event and, like a second purge, is deleting old rows.
+    client.begin_transaction().await.unwrap();
+    store.enqueue(&mut client, event("open", 1)).await.unwrap();
+    run(
+        &mut client,
+        &format!("DELETE FROM {} WHERE id <= 3", db.table),
+    )
+    .await;
+
+    let purge = store.purge_done(Duration::ZERO, 100, None);
+    let purged = tokio::time::timeout(Duration::from_secs(2), purge).await;
+    assert_eq!(purged.expect("no wait").unwrap(), 7);
+    client.commit_transaction().await.unwrap();
+    assert_eq!(count(&mut client, &db.table).await, 1);
+}
+
+/// A server restart or an idle limit closes connections between two calls. If `mark_done` failed
+/// for that, records that are already in Kafka would go out a second time.
+async fn a_connection_closed_by_the_server_is_replaced(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    enqueue_all(&mut client, &store, vec![event("o-1", 1), event("o-2", 1)]).await;
+    // Two calls at once leave two idle connections.
+    let (a, b) = tokio::join!(store.claim_batch(1), store.claim_batch(1));
+    let mut claimed = [a.unwrap(), b.unwrap()].concat();
+    claimed.extend(store.claim_batch(10).await.unwrap());
+    let ids: Vec<i64> = claimed.iter().map(|r| r.id).collect();
+    assert_eq!(ids.len(), 2);
+
+    // The table's name is the application name of the store's connections.
+    let sessions = format!(
+        "SELECT session_id FROM sys.dm_exec_sessions WHERE program_name = '{}'",
+        db.table
+    );
+    let open = run(&mut client, &sessions).await;
+    assert_eq!(open.len(), 2);
+    for row in &open {
+        let session: i16 = row.get(0).unwrap();
+        run(&mut client, &format!("KILL {session}")).await;
+    }
+    store.mark_done(&ids).await.unwrap();
+    for aggregate in ["o-1", "o-2"] {
+        assert_eq!(row_state(&mut client, &db.table, aggregate).await.0, 2);
+    }
+}
+
+/// `tokio::select!` and timeouts drop a call in the middle. Its connection may then have half an
+/// answer on the way, or an open transaction, and must not serve the next call.
+async fn a_dropped_call_leaves_nothing_behind(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    let events = (0..50).map(|i| event(&format!("o-{i}"), 1)).collect();
+    enqueue_all(&mut client, &store, events).await;
+    let mut dropped = 0;
+    for i in 0..50 {
+        let limit = Duration::from_millis(i % 10);
+        let call = tokio::time::timeout(limit, store.claim_batch(1)).await;
+        dropped += usize::from(call.is_err());
+    }
+    assert!(dropped >= 10, "only {dropped} calls were dropped");
+
+    let open = format!(
+        "SELECT session_id FROM sys.dm_exec_sessions
+         WHERE program_name = '{}' AND open_transaction_count > 0",
+        db.table
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // The server needs a moment to notice that a client is gone.
+    while !run(&mut client, &open).await.is_empty() {
+        assert!(Instant::now() < deadline, "a transaction stayed open");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let next = async {
+        enqueue_all(&mut client, &store, vec![event("new", 1)]).await;
+        store.claim_batch(100).await.unwrap()
+    };
+    let claimed = tokio::time::timeout(Duration::from_secs(2), next).await;
+    let claimed = claimed.expect("no wait for the dropped calls");
+    assert_eq!(claimed.last().unwrap().aggregate_id, "new");
 }

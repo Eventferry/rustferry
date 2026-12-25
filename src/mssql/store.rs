@@ -15,9 +15,9 @@ use crate::sql::{
 use crate::types::{BoxError, OutboxRecord, OutboxStatus};
 use crate::{DEFAULT_CLAIM_TIMEOUT, OutboxMessage, OutboxStore};
 
-/// The most rows one claim takes. SQL Server locks the whole table for a few thousand, and callers
-/// that enqueue would wait for that.
-const MAX_CLAIM: u32 = 1_000;
+/// The most rows one statement takes. SQL Server locks the whole table for a few thousand, and
+/// callers that enqueue would wait for that.
+const MAX_ROWS: u32 = 1_000;
 
 /// Outbox store backed by SQL Server.
 #[derive(Clone)]
@@ -124,6 +124,52 @@ VALUES
             )
             .await?;
         Ok(id)
+    }
+
+    /// Deletes `done` rows older than `older_than`, `batch_size` at a time, and returns how
+    /// many went. `max_rows` caps the total deleted by this call; `batch_size` 0 deletes
+    /// nothing. Run it periodically: there is no built-in scheduler. `dead` rows stay.
+    pub async fn purge_done(
+        &self,
+        older_than: Duration,
+        batch_size: u32,
+        max_rows: Option<u64>,
+    ) -> Result<u64, Error> {
+        // READPAST: two purges at the same time do not wait for each other.
+        let sql = format!(
+            "SET NOCOUNT ON;
+WITH old AS (
+  SELECT TOP (@P1) id
+  FROM {} WITH (READCOMMITTEDLOCK, READPAST, ROWLOCK)
+  WHERE status = {DONE}
+    AND processed_at IS NOT NULL
+    AND processed_at < DATEADD(MILLISECOND, -@P3, DATEADD(SECOND, -@P2, SYSUTCDATETIME()))
+  ORDER BY processed_at, id
+)
+DELETE FROM old;
+SELECT @@ROWCOUNT AS deleted;",
+            self.qualified_table()
+        );
+        let (seconds, millis) = split(older_than);
+        let mut total = 0;
+        loop {
+            let left = max_rows.map_or(u64::MAX, |max| max.saturating_sub(total));
+            let limit =
+                i64::from(batch_size.min(MAX_ROWS)).min(left.try_into().unwrap_or(i64::MAX));
+            if limit == 0 {
+                break;
+            }
+            let rows = self
+                .connections
+                .query(&sql, &[&limit, &seconds, &millis])
+                .await?;
+            let deleted: i32 = rows.first().map_or(Ok(0), |row| required(row, "deleted"))?;
+            total += deleted as u64;
+            if i64::from(deleted) < limit {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     fn qualified_table(&self) -> String {
@@ -254,7 +300,7 @@ impl OutboxStore for MssqlStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let limit = i64::from(limit.min(MAX_CLAIM));
+        let limit = i64::from(limit.min(MAX_ROWS));
         let (seconds, millis) = split(self.claim_timeout);
         let rows = self
             .connections

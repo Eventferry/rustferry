@@ -1,5 +1,6 @@
 #![cfg(all(feature = "kafka", feature = "postgres"))]
 
+#[allow(dead_code)] // shared with kafka_topics.rs, which uses the rest
 #[path = "common/kafka.rs"]
 mod kf;
 #[path = "common/postgres.rs"]

@@ -1,40 +1,24 @@
 //! The Kafka [`Publisher`]: sends a batch, reports one result per message.
 
 use std::slice;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use rdkafka::client::ClientContext;
-use rdkafka::config::ClientConfig;
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::message::{Header, OwnedHeaders};
-use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
-use rdkafka::types::RDKafkaConfRes;
+use rdkafka::producer::{FutureRecord, Producer};
 use tokio::time::{Duration, Instant};
 use tracing::Instrument;
 
 use super::KafkaConfig;
 use super::classify::to_publish_error;
+use super::client::{Client, Context, create, list_topics, reach, settle};
 use super::transaction::send_in_transaction;
 use crate::{
     BoxError, PublishError, PublishErrorKind, PublishResult, PublishableMessage, Publisher,
 };
 
-/// Logs librdkafka's client errors and keeps the last reason, so a failed `connect` can name it.
-#[derive(Clone, Default)]
-pub(super) struct Context {
-    last_error: Arc<Mutex<Option<String>>>,
-}
-
-impl ClientContext for Context {
-    fn error(&self, error: KafkaError, reason: &str) {
-        tracing::warn!(%error, reason, "kafka client error");
-        if let Ok(mut last) = self.last_error.lock() {
-            *last = Some(reason.to_owned());
-        }
-    }
-}
-
-pub(super) type Client = FutureProducer<Context>;
+/// How long the check at connect waits for a topic that is not listed, before it calls it missing.
+const LISTING_LAG: Duration = Duration::from_secs(2);
 
 /// The producer, and whether the next `publish` has to replace it.
 ///
@@ -95,96 +79,55 @@ impl KafkaPublisher {
         }
     }
 
-    fn build_producer(&self) -> Result<Client, BoxError> {
-        let mut client = ClientConfig::new();
-        for (key, value) in self.config.properties() {
-            client.set(key, value);
-        }
-        client
-            .create_with_context(self.context.clone())
-            .map_err(|e| self.property_error(e))
-    }
-
-    /// librdkafka's own error text often repeats the offending value, which may be a secret that
-    /// was set under the wrong key, so the message is built from the key and the result code.
-    fn property_error(&self, error: KafkaError) -> BoxError {
-        match error {
-            KafkaError::ClientConfig(code, desc, key, _) => {
-                if desc.contains("not supported in this build") {
-                    format!("Kafka property {key} is not supported in this build of eventferry")
-                } else if code == RDKafkaConfRes::RD_KAFKA_CONF_UNKNOWN {
-                    format!("unknown Kafka property {key}")
-                } else {
-                    format!("invalid value for Kafka property {key}")
-                }
-                .into()
-            }
-            KafkaError::ClientCreation(text) => redact(&text, self.config.raw_values()).into(),
-            other => other.into(),
-        }
-    }
-
-    /// The error of a `connect` that found no broker: where it looked, for how long, and why not.
-    fn unreachable_error(&self) -> BoxError {
-        let properties = self.config.properties();
-        let brokers = properties
-            .get("bootstrap.servers")
-            .or_else(|| properties.get("metadata.broker.list"))
-            .map_or("", String::as_str);
-        let reason = self
-            .context
-            .last_error
-            .lock()
-            .ok()
-            .and_then(|last| last.clone())
-            .map(|r| format!("; last error: {r}"))
-            .unwrap_or_default();
-        format!(
-            "no Kafka broker reachable at {brokers} within {:?}{reason}",
-            self.config.connect_timeout
-        )
-        .into()
-    }
-
     /// Connects a new producer. A transactional one takes over its transactional id, which also
-    /// ends whatever the previous producer with that id left open.
+    /// ends whatever the previous producer with that id left open. Before that, the `required` topics
+    /// must exist: a producer that is given up over a missing one has fenced nobody.
     ///
     /// One at a time, also after a caller has dropped its future: the work goes on in its blocking
     /// task then, and an `init_transactions` that came late would fence the next producer.
-    async fn open(&self) -> Result<Slot, BoxError> {
+    async fn open(&self, required: &[String]) -> Result<Slot, BoxError> {
         let turn = self.opening.clone().lock_owned().await;
-        if let Ok(mut last) = self.context.last_error.lock() {
-            *last = None;
-        }
-        let producer = self.build_producer()?;
-        let (transactional, limit) = (self.transactional, self.config.connect_timeout);
-        let slot = tokio::task::spawn_blocking(move || {
+        let producer: Client = create(&self.config, &self.context)?;
+        let (config, context) = (self.config.clone(), self.context.clone());
+        let (transactional, mut missing) = (self.transactional, required.to_vec());
+        tokio::task::spawn_blocking(move || {
             // Dropped in reverse order: a client that failed is closed before the turn ends, so
             // that nothing it still tries can reach the broker later.
             let _turn = turn;
             let producer = producer;
-            if producer.client().fetch_cluster_id(limit).is_none() {
-                return Ok(None);
+            let limit = config.connect_timeout;
+            reach(&producer, &config, &context, limit)?;
+            if !missing.is_empty() {
+                let list = || list_topics(&producer, limit);
+                let topics = settle(LISTING_LAG, list, |topics| {
+                    missing.iter().all(|topic| topics.contains_key(topic))
+                })?;
+                missing.retain(|topic| !topics.contains_key(topic));
+            }
+            if !missing.is_empty() {
+                let missing = missing.join(", ");
+                let error = format!("Kafka topics missing, or hidden from this client: {missing}");
+                return Err(error.into());
             }
             if transactional {
                 producer.init_transactions(limit)?;
             }
-            Ok::<_, KafkaError>(Some(Slot {
+            Ok(Slot {
                 producer: Some(producer),
                 broken: false,
-            }))
+            })
         })
-        .await??;
-        slot.ok_or_else(|| self.unreachable_error())
+        .await?
     }
 
     /// Closes the producer and connects a new one. If that fails the next `publish` tries again.
+    /// Does not check the topics again: one that was deleted must not stop the others.
     async fn replace(&self, slot: &mut Slot) -> Result<(), BoxError> {
         *slot = Slot {
             producer: None,
             broken: true,
         };
-        *slot = self.open().await?;
+        *slot = self.open(&[]).await?;
         Ok(())
     }
 
@@ -240,7 +183,7 @@ impl Publisher for KafkaPublisher {
     async fn connect(&self) -> Result<(), BoxError> {
         let mut slot = self.slot.lock().await;
         if slot.producer.is_none() {
-            *slot = self.open().await?;
+            *slot = self.open(&self.config.validate_topics).await?;
         }
         Ok(())
     }
@@ -320,15 +263,6 @@ impl Publisher for KafkaPublisher {
         .await??;
         Ok(())
     }
-}
-
-/// Replaces every occurrence of a configured value with `***`. librdkafka trims a value before it
-/// repeats it.
-fn redact<'a>(text: &str, values: impl Iterator<Item = &'a str>) -> String {
-    values
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .fold(text.to_owned(), |text, v| text.replace(v, "***"))
 }
 
 /// The error of the first fenced record, if any.
@@ -701,20 +635,6 @@ mod tests {
                 "IsolationBudgetExceeded",
                 "IsolationBudgetExceeded"
             ]
-        );
-    }
-
-    #[test]
-    fn redact_hides_configured_values_only() {
-        let text = "Failed to open /etc/hunter2.pem with key hunter2 on broker a:9092";
-        assert_eq!(
-            redact(text, ["hunter2", ""].into_iter()),
-            "Failed to open /etc/***.pem with key *** on broker a:9092"
-        );
-        // librdkafka trims a value before it repeats it.
-        assert_eq!(
-            redact("bad key hunter2", [" hunter2\n"].into_iter()),
-            "bad key ***"
         );
     }
 

@@ -3,6 +3,14 @@
 All notable changes to this crate are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `KafkaAdmin::ensure_topics` creates missing topics and, with `TopicSpec::grow_partitions`, adds partitions to existing ones.
+- `KafkaConfig::validate_topics`: topics that must exist when the publisher connects. The check names every missing one, before the publisher takes over its `transactional_id`.
+- `KafkaAdmin::health_check` for readiness endpoints.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

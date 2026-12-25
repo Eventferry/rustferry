@@ -63,9 +63,20 @@ pub struct KafkaConfig {
     /// out; turn it on only if there is never more than one. The relay still ends if the second send
     /// is fenced as well, or if no new connection comes about.
     pub auto_recover_from_fence: bool,
-    /// Limits each of these on its own: reaching a broker, taking over the transactional id, and
-    /// committing or aborting a transaction. Defaults to 10 seconds.
+    /// Limits each of these on its own: reaching a broker, listing the topics for
+    /// [`validate_topics`](Self::validate_topics), taking over the transactional id, and committing or
+    /// aborting a transaction. Also each step of [`KafkaAdmin::ensure_topics`](super::KafkaAdmin::ensure_topics).
+    /// Defaults to 10 seconds.
     pub connect_timeout: Duration,
+    /// Topics that must exist when the publisher connects, dead-letter topic included. Empty (the
+    /// default) checks nothing.
+    ///
+    /// `connect` fails and names every topic that is missing, and with it the relay ends before it has
+    /// claimed a row. It does so before it takes over the transactional id, so an instance with wrong
+    /// settings leaves the running one alone. A topic this client may not describe counts as missing.
+    /// A new topic can take a moment to show, so the check looks for up to 2 seconds before it fails.
+    /// The check never creates a topic, and it is not repeated when a lost connection is replaced.
+    pub validate_topics: Vec<String>,
     properties: BTreeMap<String, String>,
 }
 
@@ -77,6 +88,7 @@ impl KafkaConfig {
             transactional_id: None,
             auto_recover_from_fence: false,
             connect_timeout: Duration::from_secs(10),
+            validate_topics: Vec::new(),
             properties: BTreeMap::new(),
         }
     }
@@ -91,6 +103,17 @@ impl KafkaConfig {
     /// The values set with [`set`](Self::set): the ones that may be secrets.
     pub(crate) fn raw_values(&self) -> impl Iterator<Item = &str> {
         self.properties.values().map(String::as_str)
+    }
+
+    /// The settings for a client that sends no messages. It asks for no producer id, which would take
+    /// rights of its own, and leaves the transactional id alone.
+    pub(crate) fn without_producing(&self) -> Self {
+        let mut config = self.clone();
+        config.transactional_id = None;
+        for key in ["transactional.id", "enable.gapless.guarantee"] {
+            config.properties.remove(key);
+        }
+        config.set("enable.idempotence", "false")
     }
 
     pub(crate) fn properties(&self) -> BTreeMap<String, String> {
@@ -130,6 +153,7 @@ impl fmt::Debug for KafkaConfig {
             .field("transactional_id", &self.transactional_id)
             .field("auto_recover_from_fence", &self.auto_recover_from_fence)
             .field("connect_timeout", &self.connect_timeout)
+            .field("validate_topics", &self.validate_topics)
             .field("properties", &self.properties.keys().collect::<Vec<_>>())
             .finish()
     }
@@ -193,6 +217,18 @@ mod tests {
             .set("transactional.id", "raw-0")
             .properties();
         assert_eq!(p["transactional.id"], "raw-0");
+    }
+
+    #[test]
+    fn a_client_that_sends_nothing_asks_for_no_producer_id() {
+        let mut config = KafkaConfig::new(["a:9092"]).set("sasl.username", "me");
+        config.transactional_id = Some("orders-0".into());
+        for config in [config.clone(), config.set("transactional.id", "raw-0")] {
+            let p = config.without_producing().properties();
+            assert!(!p.contains_key("transactional.id"));
+            assert_eq!(p["enable.idempotence"], "false");
+            assert_eq!(p["sasl.username"], "me");
+        }
     }
 
     #[test]

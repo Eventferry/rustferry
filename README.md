@@ -336,7 +336,7 @@ This is tested. The [`interop/`](./interop) tests run the compiled Rust example 
 Four things to keep in mind:
 
 - On MySQL and MariaDB, use `@eventferry/mysql` 3.5.1 or later. Older versions can claim two events of one aggregate at once while your service writes, and they can then arrive in the wrong order. That happens without the Rust relay too.
-- On SQL Server, a claim of `@eventferry/mssql` 1.2.7 waits for every open transaction that has written an event, and its relay sends nothing in the meantime. The Rust relay goes on, except for rows that the waiting claim has locked.
+- On SQL Server, use `@eventferry/mssql` 1.2.8 or later. A claim of an older version waits for every open transaction that has written an event, and its relay sends nothing in the meantime. The Rust relay goes on, except for rows that the waiting claim has locked.
 - Give every running instance its own `transactional_id`, TypeScript instances included. See [Delivery](#delivery).
 - In a row you wrote by hand, a header value that is not a string is sent as its JSON text. `{"retry": 3}` goes out as `"3"`.
 

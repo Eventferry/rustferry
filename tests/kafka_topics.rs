@@ -1,11 +1,11 @@
-//! Topics: the check at connect, and creating them.
+//! Topics: the check at connect, and creating them. And the health check.
 #![cfg(feature = "kafka")]
 
 #[allow(dead_code)] // shared with kafka_publisher.rs, which uses the rest
 #[path = "common/kafka.rs"]
 mod kf;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eventferry::kafka::{KafkaAdmin, KafkaConfig, KafkaPublisher, TopicSpec};
 use eventferry::{PublishableMessage, Publisher};
@@ -252,4 +252,28 @@ async fn admin_leaves_a_transactional_publisher_alone() {
     assert_eq!(kafka.partitions(&new), Some(1));
     assert_publishes(&publisher, &topic).await;
     publisher.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn health_check_measures_a_reachable_broker() {
+    let kafka = TestKafka::start().await;
+    let limit = Duration::from_secs(10);
+    let admin = KafkaAdmin::new(config(&kafka));
+    let latency = admin.health_check(limit).await.unwrap();
+    assert!(latency > Duration::ZERO && latency < limit, "{latency:?}");
+}
+
+#[tokio::test]
+async fn health_check_keeps_to_its_own_timeout() {
+    let config = KafkaConfig::new(["127.0.0.1:1"]).set("sasl.password", "hunter2");
+    assert_eq!(config.connect_timeout, Duration::from_secs(10));
+    let started = Instant::now();
+    let result = KafkaAdmin::new(config)
+        .health_check(Duration::from_millis(300))
+        .await;
+
+    let error = result.unwrap_err().to_string();
+    assert!(started.elapsed() < Duration::from_secs(2), "{error}");
+    assert!(error.contains("127.0.0.1:1 within 300ms"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
 }

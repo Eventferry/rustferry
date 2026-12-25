@@ -1,7 +1,7 @@
-//! Prepares the topics a service needs.
+//! Prepares the topics a service needs, and checks that Kafka can be reached.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use rdkafka::admin::{
@@ -83,7 +83,10 @@ impl TopicSpec {
     }
 }
 
-/// Prepares topics, over a connection of its own for each call.
+/// Prepares topics and checks the health of Kafka, over a connection of its own for each call.
+///
+/// It is separate from [`KafkaPublisher`](super::KafkaPublisher) so that it stays in your hands while
+/// the relay owns the publisher.
 #[derive(Debug, Clone)]
 pub struct KafkaAdmin {
     config: KafkaConfig,
@@ -117,6 +120,24 @@ impl KafkaAdmin {
         let runtime = tokio::runtime::Handle::current();
         // On a blocking thread to the end, because closing a client blocks as well.
         tokio::task::spawn_blocking(move || runtime.block_on(ensure(&config, &topics))).await?
+    }
+
+    /// Connects to Kafka, asks a broker for the cluster id, and returns how long that took.
+    ///
+    /// This proves that the brokers can be reached and accept the login, not that a topic can be
+    /// written to. Use it for readiness, not for liveness: a restart does not bring Kafka back.
+    ///
+    /// Each call opens and closes a connection of its own, so ask every few seconds, not on every
+    /// request. `timeout` covers the connecting too; [`KafkaConfig::connect_timeout`] plays no part. A
+    /// wrong password also shows only when it is over, because librdkafka keeps trying until then.
+    pub async fn health_check(&self, timeout: Duration) -> Result<Duration, BoxError> {
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let _admin = connect(&config, timeout)?;
+            Ok(started.elapsed())
+        })
+        .await?
     }
 }
 

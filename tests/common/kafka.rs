@@ -14,7 +14,7 @@ use eventferry::{
     JsonSerializer, OutboxRecord, OutboxStatus, PublishableMessage, build_publishable,
 };
 use futures_util::FutureExt;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, TopicReplication};
 use rdkafka::bindings as ffi;
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
@@ -136,6 +136,46 @@ impl TestKafka {
         for result in results {
             result.unwrap_or_else(|(topic, code)| panic!("creating {topic} failed: {code}"));
         }
+    }
+
+    /// How many partitions `topic` has, `None` if it does not exist. Asks for the whole list, because
+    /// the broker creates a topic it is asked for by name.
+    pub fn partitions(&self, topic: &str) -> Option<usize> {
+        let admin = self.admin();
+        let metadata = admin.inner().fetch_metadata(None, Duration::from_secs(10));
+        let metadata = metadata.expect("topic list");
+        let found = metadata.topics().iter().find(|t| t.name() == topic);
+        found.map(|t| t.partitions().len())
+    }
+
+    /// Deletes `topic` and returns once it is gone from the topic list.
+    pub async fn delete_topic(&self, topic: &str) {
+        let results = self
+            .admin()
+            .delete_topics(&[topic], &AdminOptions::new())
+            .await
+            .expect("delete topic request");
+        for result in results {
+            result.unwrap_or_else(|(topic, code)| panic!("deleting {topic} failed: {code}"));
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while self.partitions(topic).is_some() {
+            assert!(Instant::now() < end, "{topic} is still listed after 10 s");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The value of a topic setting, as the broker sees it.
+    pub async fn topic_config(&self, topic: &str, key: &str) -> Option<String> {
+        let topic = ResourceSpecifier::Topic(topic);
+        let results = self
+            .admin()
+            .describe_configs([&topic], &AdminOptions::new())
+            .await
+            .expect("describe configs request");
+        let resource = results.into_iter().next().expect("one resource");
+        let resource = resource.expect("topic settings");
+        resource.get(key).and_then(|entry| entry.value.clone())
     }
 
     /// Forbids everyone `operation` on `topic`, and returns once the broker obeys. Describe stays

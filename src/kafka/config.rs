@@ -63,9 +63,18 @@ pub struct KafkaConfig {
     /// out; turn it on only if there is never more than one. The relay still ends if the second send
     /// is fenced as well, or if no new connection comes about.
     pub auto_recover_from_fence: bool,
-    /// Limits each of these on its own: reaching a broker, taking over the transactional id, and
-    /// committing or aborting a transaction. Defaults to 10 seconds.
+    /// Limits each of these on its own: reaching a broker, listing the topics for
+    /// [`validate_topics`](Self::validate_topics), taking over the transactional id, and committing or
+    /// aborting a transaction. Defaults to 10 seconds.
     pub connect_timeout: Duration,
+    /// Topics that must exist when the publisher connects, dead-letter topic included. Empty (the
+    /// default) checks nothing.
+    ///
+    /// `connect` fails and names every topic that is missing, and with it the relay ends before it has
+    /// claimed a row. It does so before it takes over the transactional id, so an instance with wrong
+    /// settings leaves the running one alone. A topic this client may not describe counts as missing.
+    /// The check never creates a topic, and it is not repeated when a lost connection is replaced.
+    pub validate_topics: Vec<String>,
     properties: BTreeMap<String, String>,
 }
 
@@ -77,6 +86,7 @@ impl KafkaConfig {
             transactional_id: None,
             auto_recover_from_fence: false,
             connect_timeout: Duration::from_secs(10),
+            validate_topics: Vec::new(),
             properties: BTreeMap::new(),
         }
     }
@@ -130,6 +140,7 @@ impl fmt::Debug for KafkaConfig {
             .field("transactional_id", &self.transactional_id)
             .field("auto_recover_from_fence", &self.auto_recover_from_fence)
             .field("connect_timeout", &self.connect_timeout)
+            .field("validate_topics", &self.validate_topics)
             .field("properties", &self.properties.keys().collect::<Vec<_>>())
             .finish()
     }

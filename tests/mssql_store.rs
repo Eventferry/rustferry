@@ -66,6 +66,7 @@ both_databases!(
     rows_locked_by_someone_else_are_passed_over,
     a_deadlock_is_retried,
     a_large_claim_is_capped,
+    a_second_look_does_not_exceed_the_limit,
     a_reclaimed_row_counts_an_attempt,
     a_retry_far_ahead_is_kept,
     a_future_retry_time_is_not_claimable,
@@ -487,6 +488,35 @@ async fn a_large_claim_is_capped(database: Database) {
     assert_eq!(store.claim_batch(5_000).await.unwrap().len(), 500);
     let after: Option<i64> = run(&mut client, &table_locks).await[0].get(0);
     assert_eq!(after, before);
+}
+
+/// A claim looks again when it gets none of the rows it found. Those can be free by then.
+async fn a_second_look_does_not_exceed_the_limit(database: Database) {
+    let (db, mut first, store) = setup(database).await;
+    let events = [("o-1", 1), ("o-2", 1), ("o-1", 2), ("o-2", 2)];
+    let events = events.map(|(aggregate, n)| event(aggregate, n));
+    enqueue_all(&mut first, &store, events.into()).await;
+    assert_eq!(store.claim_batch(10).await.unwrap().len(), 2);
+    let done = |id: i64| format!("UPDATE {} SET status = 2 WHERE id = {id}", db.table);
+    let (mut second, mut third) = (db.client().await, db.client().await);
+    run(&mut first, &format!("BEGIN TRAN; {}", done(1))).await;
+    run(&mut second, &format!("BEGIN TRAN; {}", done(2))).await;
+
+    let finish_row_1 = done(1);
+    let pause = || tokio::time::sleep(Duration::from_millis(400));
+    let (claimed, ()) = tokio::join!(store.claim_batch(1), async {
+        // The claim has found row 3 and waits for row 1, which stays unfinished at first.
+        pause().await;
+        tokio::join!(run(&mut third, &finish_row_1), async {
+            pause().await;
+            run(&mut first, "ROLLBACK").await;
+        });
+        // Row 3 is free now. The claim has found row 4 and waits for row 2.
+        pause().await;
+        run(&mut second, "COMMIT").await;
+    });
+    let ids: Vec<i64> = claimed.unwrap().iter().map(|r| r.id).collect();
+    assert_eq!(ids, [4]);
 }
 
 async fn a_reclaimed_row_counts_an_attempt(database: Database) {

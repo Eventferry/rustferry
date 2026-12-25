@@ -184,10 +184,10 @@ impl MssqlStore {
     /// Finds due rows without waiting for a lock, then takes those that are still free, due and
     /// the head of their aggregate. Both steps and their retries are one request.
     ///
-    /// `@eventferry/mssql` 1.2.7 does it in one statement, which looks for earlier rows with a
-    /// locking read. That read waits for every transaction that has written an event and is still
-    /// open, and so does the whole relay. A read without locks does not wait, but it misses a row
-    /// that is being updated: its index entry is gone for a moment. So the first step only finds
+    /// `@eventferry/mssql` does the same since 1.2.8. Before, one statement looked for earlier rows
+    /// with a locking read. That read waits for every transaction that has written an event and is
+    /// still open, and so does the whole relay. A read without locks does not wait, but it misses a
+    /// row that is being updated: its index entry is gone for a moment. So the first step only finds
     /// candidates, and the second step looks for earlier rows again, with locks. There it seldom
     /// waits, because the first step leaves out aggregates with an uncommitted row.
     ///
@@ -223,7 +223,7 @@ impl MssqlStore {
         // OUTPUT INTO, because OUTPUT alone fails on a table with triggers.
         format!(
             "SET NOCOUNT ON;
-DECLARE @due TABLE (id BIGINT NOT NULL PRIMARY KEY);
+DECLARE @due TABLE (id BIGINT NOT NULL PRIMARY KEY, round INT NOT NULL);
 DECLARE @claimed TABLE (
   id              BIGINT        NOT NULL PRIMARY KEY,
   message_id      NVARCHAR(64)  NOT NULL,
@@ -242,8 +242,8 @@ DECLARE @claimed TABLE (
 DECLARE @round INT = 0;
 WHILE @round < 10
 BEGIN
-  INSERT INTO @due (id)
-  SELECT TOP (@P1) o.id
+  INSERT INTO @due (id, round)
+  SELECT TOP (@P1) o.id, @round
   FROM {t} AS o WITH (READCOMMITTEDLOCK, READPAST, {due_rows})
   WHERE o.status IN (0, 1, 3)
     AND {is_due}
@@ -264,7 +264,8 @@ BEGIN
          inserted.processed_at
     INTO @claimed
   FROM {t} AS o WITH (READCOMMITTEDLOCK, READPAST, UPDLOCK, ROWLOCK, FORCESEEK)
-  JOIN @due AS d ON d.id = o.id
+  -- Only this round's rows: earlier ones can be free by now, and would exceed the limit.
+  JOIN @due AS d ON d.id = o.id AND d.round = @round
   WHERE {is_due}
     AND {confirmed}
   OPTION (MAXDOP 1);

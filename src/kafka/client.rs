@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rdkafka::client::{Client, ClientContext};
 use rdkafka::config::{ClientConfig, FromClientConfigAndContext};
@@ -96,6 +96,25 @@ pub(super) fn partition_counts<C: ClientContext>(
     Ok(topics
         .map(|t| (t.name().to_owned(), t.partitions().len()))
         .collect())
+}
+
+/// How long a broker may take to list what the controller has created or grown.
+const LISTING_LAG: Duration = Duration::from_secs(2);
+
+/// [`partition_counts`] once `ready` accepts them, or as they are after [`LISTING_LAG`]. Blocks.
+pub(super) fn settled_partition_counts<C: ClientContext>(
+    client: &Client<C>,
+    limit: Duration,
+    ready: impl Fn(&BTreeMap<String, usize>) -> bool,
+) -> KafkaResult<BTreeMap<String, usize>> {
+    let started = Instant::now();
+    loop {
+        let counts = partition_counts(client, limit)?;
+        if ready(&counts) || started.elapsed() >= LISTING_LAG {
+            return Ok(counts);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Replaces every occurrence of a configured value with `***`. librdkafka trims a value before it

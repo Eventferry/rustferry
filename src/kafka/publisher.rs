@@ -11,7 +11,7 @@ use tracing::Instrument;
 
 use super::KafkaConfig;
 use super::classify::to_publish_error;
-use super::client::{Context, create, partition_counts, unreachable_error};
+use super::client::{Context, create, settled_partition_counts, unreachable_error};
 use super::transaction::send_in_transaction;
 use crate::{
     BoxError, PublishError, PublishErrorKind, PublishResult, PublishableMessage, Publisher,
@@ -98,7 +98,9 @@ impl KafkaPublisher {
                 return Ok(None);
             }
             if !missing.is_empty() {
-                let topics = partition_counts(producer.client(), limit)?;
+                let topics = settled_partition_counts(producer.client(), limit, |topics| {
+                    missing.iter().all(|topic| topics.contains_key(topic))
+                })?;
                 missing.retain(|topic| !topics.contains_key(topic));
             }
             if !missing.is_empty() {

@@ -73,6 +73,7 @@ pub struct KafkaConfig {
     /// `connect` fails and names every topic that is missing, and with it the relay ends before it has
     /// claimed a row. It does so before it takes over the transactional id, so an instance with wrong
     /// settings leaves the running one alone. A topic this client may not describe counts as missing.
+    /// A new topic can take a moment to show, so the check looks for up to 2 seconds before it fails.
     /// The check never creates a topic, and it is not repeated when a lost connection is replaced.
     pub validate_topics: Vec<String>,
     properties: BTreeMap<String, String>,

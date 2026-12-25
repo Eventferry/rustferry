@@ -1,12 +1,15 @@
-//! Topics: the check at connect.
+//! Topics: the check at connect, and creating them.
 #![cfg(feature = "kafka")]
 
 #[allow(dead_code)] // shared with kafka_publisher.rs, which uses the rest
 #[path = "common/kafka.rs"]
 mod kf;
 
-use eventferry::kafka::{KafkaConfig, KafkaPublisher};
+use std::time::Duration;
+
+use eventferry::kafka::{KafkaAdmin, KafkaConfig, KafkaPublisher, TopicSpec};
 use eventferry::{PublishableMessage, Publisher};
+use futures_util::future::join_all;
 use kf::TestKafka;
 
 fn message(topic: &str) -> [PublishableMessage; 1] {
@@ -61,6 +64,26 @@ async fn connect_names_every_missing_topic() {
     publisher.disconnect().await.unwrap();
 }
 
+// A broker lists a new topic a moment after it was created, longer under load. Here that moment is
+// made visible by creating the topic late.
+#[tokio::test]
+async fn connect_waits_a_moment_for_a_topic_that_is_not_listed_yet() {
+    let kafka = TestKafka::start().await;
+    let topic = TestKafka::unique_topic("orders");
+    let mut config = config(&kafka);
+    config.validate_topics = vec![topic.clone()];
+    let publisher = KafkaPublisher::new(config);
+
+    let create = async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        kafka.create_topic(&topic, 1, &[]).await;
+    };
+    let (connected, ()) = tokio::join!(publisher.connect(), create);
+
+    connected.unwrap();
+    publisher.disconnect().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_failed_check_leaves_the_running_publisher_alone() {
     let kafka = TestKafka::start().await;
@@ -94,5 +117,139 @@ async fn a_reconnect_does_not_check_again() {
     other.connect().await.unwrap();
 
     assert_publishes(&publisher, &orders).await;
+    publisher.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn creates_what_is_missing_and_leaves_the_rest_alone() {
+    let kafka = TestKafka::start().await;
+    let [existing, new, plain] = ["existing", "new", "plain"].map(TestKafka::unique_topic);
+    kafka.create_topic(&existing, 2, &[]).await;
+    let admin = KafkaAdmin::new(config(&kafka));
+    let topics = [
+        TopicSpec::new(&existing)
+            .partitions(5)
+            .set("retention.ms", "86400000"),
+        TopicSpec::new(&new)
+            .partitions(3)
+            .replication_factor(1)
+            .set("retention.ms", "86400000"),
+        TopicSpec::new(&plain),
+    ];
+
+    // The second time there is nothing left to do.
+    for _ in 0..2 {
+        admin.ensure_topics(topics.clone()).await.unwrap();
+        let counts = [&existing, &new, &plain].map(|topic| kafka.partitions(topic));
+        assert_eq!(counts, [Some(2), Some(3), Some(1)]);
+    }
+    let retention = |topic| kafka.topic_config(topic, "retention.ms");
+    assert_eq!(retention(&new).await.as_deref(), Some("86400000"));
+    assert_ne!(retention(&existing).await.as_deref(), Some("86400000"));
+}
+
+#[tokio::test]
+async fn an_empty_list_asks_nobody() {
+    let admin = KafkaAdmin::new(KafkaConfig::new(["127.0.0.1:1"]));
+    admin.ensure_topics([]).await.unwrap();
+}
+
+#[tokio::test]
+async fn grows_partitions_only_when_asked() {
+    let kafka = TestKafka::start().await;
+    let topic = TestKafka::unique_topic("orders");
+    kafka.create_topic(&topic, 2, &[]).await;
+    let admin = KafkaAdmin::new(config(&kafka));
+
+    let spec = TopicSpec::new(&topic).partitions(5).grow_partitions();
+    admin.ensure_topics([spec]).await.unwrap();
+    assert_eq!(kafka.partitions(&topic), Some(5));
+
+    let fewer = TopicSpec::new(&topic).partitions(3).grow_partitions();
+    admin.ensure_topics([fewer]).await.unwrap();
+    assert_eq!(kafka.partitions(&topic), Some(5));
+}
+
+#[tokio::test]
+async fn instances_that_start_together_all_succeed() {
+    let kafka = TestKafka::start().await;
+    let new: Vec<_> = (0..10).map(|_| TestKafka::unique_topic("new")).collect();
+    let grown: Vec<_> = (0..10).map(|_| TestKafka::unique_topic("grown")).collect();
+    for topic in &grown {
+        kafka.create_topic(topic, 1, &[]).await;
+    }
+    let topics: Vec<_> = new
+        .iter()
+        .chain(&grown)
+        .map(|topic| TopicSpec::new(topic).partitions(3).grow_partitions())
+        .collect();
+
+    let instances = (0..4).map(|_| {
+        let (admin, topics) = (KafkaAdmin::new(config(&kafka)), topics.clone());
+        async move { admin.ensure_topics(topics).await }
+    });
+    for result in join_all(instances).await {
+        result.unwrap();
+    }
+
+    for topic in new.iter().chain(&grown) {
+        assert_eq!(kafka.partitions(topic), Some(3), "{topic}");
+    }
+}
+
+#[tokio::test]
+async fn every_refused_topic_is_named_and_the_others_exist() {
+    let kafka = TestKafka::start().await;
+    let [replicated, typo, negative, good] =
+        ["replicated", "typo", "negative", "good"].map(TestKafka::unique_topic);
+
+    let result = KafkaAdmin::new(config(&kafka))
+        .ensure_topics([
+            TopicSpec::new(&replicated).replication_factor(3), // there is one broker
+            TopicSpec::new(&typo).set("retention.mss", "1"),
+            TopicSpec::new(&negative).partitions(-5), // librdkafka refuses this one by itself
+            TopicSpec::new(&good),
+        ])
+        .await;
+
+    let error = result.unwrap_err().to_string();
+    for (topic, reason) in [
+        (&replicated, "InvalidReplicationFactor"),
+        (&typo, "InvalidConfig"),
+        (&negative, "num_partitions"),
+    ] {
+        let named = error.split("; ").find(|part| part.contains(topic));
+        assert!(named.is_some_and(|part| part.contains(reason)), "{error}");
+    }
+    assert!(!error.contains(&good), "{error}");
+    assert_eq!(kafka.partitions(&good), Some(1));
+}
+
+#[tokio::test]
+async fn an_unreachable_broker_is_named_after_the_connect_timeout() {
+    let mut config = KafkaConfig::new(["127.0.0.1:1"]);
+    config.connect_timeout = Duration::from_millis(300);
+    let result = KafkaAdmin::new(config)
+        .ensure_topics([TopicSpec::new("orders")])
+        .await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("127.0.0.1:1 within 300ms"), "{error}");
+}
+
+#[tokio::test]
+async fn admin_leaves_a_transactional_publisher_alone() {
+    let kafka = TestKafka::start().await;
+    let topic = existing_topic(&kafka, "orders").await;
+    let config = transactional(&kafka, "order-service-admin");
+    let publisher = KafkaPublisher::new(config.clone());
+    publisher.connect().await.unwrap();
+    assert_publishes(&publisher, &topic).await;
+
+    let new = TestKafka::unique_topic("new");
+    let admin = KafkaAdmin::new(config);
+    admin.ensure_topics([TopicSpec::new(&new)]).await.unwrap();
+
+    assert_eq!(kafka.partitions(&new), Some(1));
+    assert_publishes(&publisher, &topic).await;
     publisher.disconnect().await.unwrap();
 }

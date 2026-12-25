@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Transactional outbox for Postgres, MySQL, MariaDB and Kafka, wire-compatible with the
-//! eventferry npm packages.
+//! Transactional outbox for Postgres, MySQL, MariaDB, SQL Server and Kafka, wire-compatible with
+//! the eventferry npm packages.
 //!
 //! Your service writes an event into an outbox table in the same transaction as its data. A
 //! [`Relay`] claims the rows, publishes them to Kafka and marks them done. It delivers at least
@@ -36,6 +36,7 @@
 //!
 //! * `postgres`: `PostgresStore`, `PostgresNotifyWaker` and the SQL for the table.
 //! * `mysql`: `MysqlStore` for MySQL and MariaDB, and the SQL for the table.
+//! * `mssql`: `MssqlStore` for SQL Server, and the SQL for the table.
 //! * `kafka`: `KafkaPublisher`, `KafkaAdmin` and `KafkaConfig`, on librdkafka.
 //! * `kafka-ssl`, `kafka-ssl-vendored`: TLS and SCRAM for Kafka, with the system's or a vendored OpenSSL.
 //! * `kafka-zstd`: the `zstd` compression codec.
@@ -78,6 +79,12 @@ pub const DEFAULT_CLAIM_TIMEOUT: Duration = Duration::from_secs(60);
 // Compiles the Rust blocks of the README. It is not part of the crate documentation: the logo
 // in its header has relative image links that docs.rs cannot resolve. The blocks use these
 // features, so they are compiled only when all of them are on.
-#[cfg(all(doctest, feature = "postgres", feature = "mysql", feature = "kafka"))]
+#[cfg(all(
+    doctest,
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mssql",
+    feature = "kafka"
+))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;

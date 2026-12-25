@@ -2,6 +2,8 @@
 
 #[path = "common/conformance.rs"]
 mod conformance;
+#[path = "common/mssql_fixture.rs"]
+mod fixture;
 #[path = "common/mssql.rs"]
 mod ms;
 
@@ -11,12 +13,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use conformance::{ConformanceStore, Fixture, Write};
 use eventferry::mssql::{MssqlStore, create_migration_sql, create_retention_index_sql};
-use eventferry::{BoxError, OutboxMessage, OutboxStatus, OutboxStore};
+use eventferry::{OutboxMessage, OutboxStatus, OutboxStore};
+use fixture::{MsFixture, setup};
 use futures_util::FutureExt;
 use futures_util::future::join_all;
-use ms::{Client, Database, TestDb, run};
+use ms::{Client, Database, run};
 use serde_json::json;
 
 macro_rules! tests_on {
@@ -81,19 +83,8 @@ both_databases!(
     purge_waits_for_nobody,
     a_connection_closed_by_the_server_is_replaced,
     a_dropped_call_leaves_nothing_behind,
+    the_readme_statement_puts_dead_rows_back,
 );
-
-async fn setup(database: Database) -> (TestDb, Client, MssqlStore) {
-    let db = TestDb::start(database).await;
-    let mut client = db.client().await;
-    run(
-        &mut client,
-        &create_migration_sql(&db.table, "dbo").unwrap(),
-    )
-    .await;
-    let store = MssqlStore::new(db.config.clone()).table(&db.table).unwrap();
-    (db, client, store)
-}
 
 fn message() -> OutboxMessage {
     let mut m = OutboxMessage::new("orders", "order", "o-1", json!({ "n": 1 }));
@@ -229,85 +220,6 @@ async fn the_schema_is_used(database: Database) {
 }
 
 // --- conformance kit -------------------------------------------------------
-
-impl ConformanceStore for MssqlStore {
-    async fn purge_done(&self, older_than: Duration, batch_size: u32) -> Result<u64, BoxError> {
-        Ok(MssqlStore::purge_done(self, older_than, batch_size, None).await?)
-    }
-}
-
-struct MsFixture {
-    db: TestDb,
-    business: String,
-}
-
-impl MsFixture {
-    async fn start(database: Database) -> Self {
-        let (db, mut client, _) = setup(database).await;
-        let business = format!("{}_business", db.table);
-        let ddl = format!("CREATE TABLE {business} (id NVARCHAR(64) PRIMARY KEY)");
-        run(&mut client, &ddl).await;
-        Self { db, business }
-    }
-}
-
-impl Fixture for MsFixture {
-    type Store = MssqlStore;
-    const ATTEMPTS_AFTER_RECLAIM: i32 = 1;
-
-    fn new_store(&self, claim_timeout: Option<Duration>) -> MssqlStore {
-        let store = MssqlStore::new(self.db.config.clone())
-            .table(&self.db.table)
-            .unwrap();
-        match claim_timeout {
-            Some(timeout) => store.claim_timeout(timeout),
-            None => store,
-        }
-    }
-
-    async fn write_in_transaction(&self, write: Write<'_>) {
-        let store = self.new_store(None);
-        let mut client = self.db.client().await;
-        client.begin_transaction().await.unwrap();
-        client
-            .execute(
-                format!("INSERT INTO {} (id) VALUES (@P1)", self.business),
-                &[&write.business_id],
-            )
-            .await
-            .unwrap();
-        for event in write.events {
-            store.enqueue(&mut client, event).await.unwrap();
-        }
-        if let Some(hook) = write.while_open {
-            hook.await;
-        }
-        if write.commit {
-            client.commit_transaction().await.unwrap();
-        } else {
-            client.rollback_transaction().await.unwrap();
-        }
-    }
-
-    async fn business_row_exists(&self, id: &str) -> bool {
-        let sql = format!("SELECT id FROM {} WHERE id = '{id}'", self.business);
-        !run(&mut self.db.client().await, &sql).await.is_empty()
-    }
-
-    async fn read_row(&self, id: i64) -> Option<(OutboxStatus, i32)> {
-        let sql = format!(
-            "SELECT status, attempts FROM {} WHERE id = {id}",
-            self.db.table
-        );
-        let rows = run(&mut self.db.client().await, &sql).await;
-        let row = rows.first()?;
-        let status: u8 = row.get("status").unwrap();
-        Some((
-            OutboxStatus::from_code(status.into()),
-            row.get("attempts").unwrap(),
-        ))
-    }
-}
 
 macro_rules! conformance_tests {
     ($($name:ident),+ $(,)?) => {$(
@@ -862,4 +774,22 @@ async fn a_dropped_call_leaves_nothing_behind(database: Database) {
     let claimed = tokio::time::timeout(Duration::from_secs(2), next).await;
     let claimed = claimed.expect("no wait for the dropped calls");
     assert_eq!(claimed.last().unwrap().aggregate_id, "new");
+}
+
+/// The statement in the README must do here what it does on Postgres.
+async fn the_readme_statement_puts_dead_rows_back(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    enqueue_all(&mut client, &store, vec![event("o-1", 1), event("o-2", 1)]).await;
+    let claimed = store.claim_batch(10).await.unwrap();
+    store.mark_dead(claimed[0].id).await.unwrap();
+    store.mark_done(&[claimed[1].id]).await.unwrap();
+
+    let readme = include_str!("../README.md");
+    let (_, rest) = readme.split_once("```sql\n").expect("an SQL block");
+    let (sql, _) = rest.split_once("```").expect("its end");
+    run(&mut client, &sql.replace("orders_outbox", &db.table)).await;
+
+    let revived = store.claim_batch(10).await.unwrap();
+    let revived: Vec<_> = revived.iter().map(|r| (r.id, r.attempts)).collect();
+    assert_eq!(revived, [(claimed[0].id, 0)]);
 }

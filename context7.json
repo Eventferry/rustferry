@@ -1,11 +1,11 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
   "projectTitle": "eventferry for Rust",
-  "description": "Transactional outbox for Rust: write data and events in one database transaction (PostgreSQL, MySQL/MariaDB) and relay them to Kafka or Redpanda. Shares its outbox table and message format with the eventferry packages for Node.js.",
+  "description": "Transactional outbox for Rust: write data and events in one database transaction (PostgreSQL, MySQL/MariaDB, SQL Server) and relay them to Kafka or Redpanda. Shares its outbox table and message format with the eventferry packages for Node.js.",
   "rules": [
-    "The crate is named eventferry, not rustferry. No feature is on by default: turn on postgres or mysql, and kafka (kafka-ssl for TLS or SCRAM). Your own sqlx must be 0.9.",
-    "Call store.enqueue(&mut tx, message) with the same sqlx transaction as the business write, before commit. Do not publish to Kafka directly from the request handler.",
-    "Run the SQL from create_migration_sql(table) (eventferry::postgres or eventferry::mysql) before starting the relay; it is safe to repeat.",
+    "The crate is named eventferry, not rustferry. No feature is on by default: turn on postgres, mysql or mssql, and kafka (kafka-ssl for TLS or SCRAM). Your own sqlx must be 0.9; mssql uses tiberius 0.13 instead.",
+    "Call store.enqueue(&mut tx, message) with the same sqlx transaction as the business write, before commit. With mssql, pass the tiberius client after begin_transaction(). Do not publish to Kafka directly from the request handler.",
+    "Run the SQL from create_migration_sql(table) (eventferry::postgres or eventferry::mysql) or create_migration_sql(table, schema) (eventferry::mssql) before starting the relay; it is safe to repeat.",
     "Set aggregate_id to the entity id: it becomes the Kafka message key unless you set key, and events with the same aggregate_id are published in order.",
     "Run the publish side with Relay::new(store, publisher).run_until(shutdown) so the running batch finishes. If it returns an error, build a new relay, unless the kind is PublishErrorKind::Fenced.",
     "Delivery is at least once, so make consumers idempotent: drop duplicates by the message-id header."

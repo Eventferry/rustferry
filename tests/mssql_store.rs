@@ -69,6 +69,7 @@ both_databases!(
     a_reclaimed_row_counts_an_attempt,
     a_retry_far_ahead_is_kept,
     a_future_retry_time_is_not_claimable,
+    a_pending_row_waits_for_its_retry_time,
     requeue_clears_the_claim_and_keeps_attempts,
     late_failure_cannot_resurrect_a_done_row,
     payload_values_round_trip,
@@ -76,6 +77,7 @@ both_databases!(
     non_string_header_values_become_json_text,
     sql_null_headers_read_as_empty,
     an_undecodable_row_only_kills_itself,
+    half_an_emoji_holds_nothing_up,
     schema_mismatch_is_an_error_and_changes_no_row,
     empty_inputs_are_no_ops,
     purge_stops_at_max_rows_and_ignores_a_zero_batch,
@@ -615,13 +617,24 @@ async fn sql_null_headers_read_as_empty(database: Database) {
 async fn an_undecodable_row_only_kills_itself(database: Database) {
     let (db, mut client, store) = setup(database).await;
     insert_raw(&mut client, &db.table, "bad", "'{}'", "'[1]'").await;
+    // What `JSON.stringify` makes of half an emoji.
+    insert_raw(
+        &mut client,
+        &db.table,
+        "half",
+        r#"'{"v":"\ud83d"}'"#,
+        "'{}'",
+    )
+    .await;
     insert_raw(&mut client, &db.table, "ok", "'{}'", "'{}'").await;
 
     let claimed = store.claim_batch(10).await.unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].aggregate_id, "ok");
-    let (status, attempts, _) = row_state(&mut client, &db.table, "bad").await;
-    assert_eq!((status, attempts), (4, 1));
+    for dead in ["bad", "half"] {
+        let (status, attempts, _) = row_state(&mut client, &db.table, dead).await;
+        assert_eq!((status, attempts), (4, 1));
+    }
     let state = row_state(&mut client, &db.table, "ok").await;
     assert_eq!(state, (1, 0, false));
 }
@@ -792,4 +805,48 @@ async fn the_readme_statement_puts_dead_rows_back(database: Database) {
     let revived = store.claim_batch(10).await.unwrap();
     let revived: Vec<_> = revived.iter().map(|r| (r.id, r.attempts)).collect();
     assert_eq!(revived, [(claimed[0].id, 0)]);
+}
+
+/// SQL Server stores half of a surrogate pair, which `"Ali 😀".slice(0, 5)` leaves in JavaScript
+/// and `LEFT()` in SQL.
+async fn half_an_emoji_holds_nothing_up(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    let insert = format!(
+        "INSERT INTO {} (message_id, aggregate_type, aggregate_id, topic, [key], payload)
+         VALUES (N'm-1', N'order', N'o-1', N'orders', N'Ali ' + NCHAR(0xD83D), N'{{\"n\":1}}'),
+                (N'm-2', N'order', N'o-2', N'orders', NULL, N'{{\"v\":\"' + NCHAR(0xD83D) + N'\"}}'),
+                (N'm-3', N'order', N'o-3', N'orders', NULL, N'{{\"n\":3}}')",
+        db.table
+    );
+    run(&mut client, &insert).await;
+
+    let claimed = store.claim_batch(10).await.unwrap();
+    let claimed: Vec<_> = claimed
+        .iter()
+        .map(|r| (r.key.as_deref(), &r.payload))
+        .collect();
+    assert_eq!(
+        claimed,
+        [
+            (Some("Ali \u{FFFD}"), &json!({ "n": 1 })),
+            (None, &json!({ "v": "\u{FFFD}" })),
+            (None, &json!({ "n": 3 })),
+        ]
+    );
+}
+
+/// No store writes such a row, but the TypeScript store honors one that you wrote.
+async fn a_pending_row_waits_for_its_retry_time(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    enqueue_all(&mut client, &store, vec![event("o-1", 1)]).await;
+    let retry_in = |hours: i32| {
+        format!(
+            "UPDATE {} SET next_retry_at = DATEADD(HOUR, {hours}, SYSUTCDATETIME())",
+            db.table
+        )
+    };
+    run(&mut client, &retry_in(1)).await;
+    assert!(store.claim_batch(10).await.unwrap().is_empty());
+    run(&mut client, &retry_in(-1)).await;
+    assert_eq!(store.claim_batch(10).await.unwrap().len(), 1);
 }

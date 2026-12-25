@@ -128,8 +128,9 @@ describe("eventferry Rust crate and @eventferry/mssql on SQL Server", () => {
       await insert(101, "empty-key", "", '{"n":2}', {});
       // A row a dead relay left behind: `processing`, claimed 61 s ago (the timeout is 60 s).
       await insert(102, "abandoned", null, '{"n":3}', {}, 1);
+      await insert(103, "half-emoji", "Ali 😀".slice(0, 5), '{"n":4}', {});
 
-      const count = CORPUS.length + 3;
+      const count = CORPUS.length + 4;
       expect(await drainWith(library, table, dlq)).toHaveLength(count);
       const messages = await collectMessages(topic, count, 60_000, 1_000);
       expect(messages).toHaveLength(count);

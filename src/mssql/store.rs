@@ -34,7 +34,10 @@ impl MssqlStore {
     ///
     /// The store opens connections with `config` when it needs them, and keeps them for the next
     /// call. A relay mostly uses one.
-    pub fn new(config: tiberius::Config) -> Self {
+    pub fn new(mut config: tiberius::Config) -> Self {
+        // SQL Server stores half of a surrogate pair. Refusing it would fail the whole claim, over
+        // and over, after the rows were taken.
+        config.lossy_utf16_decoding(true);
         Self {
             connections: Connections::new(config),
             schema: "dbo".to_owned(),
@@ -194,8 +197,7 @@ impl MssqlStore {
         // Same conditions as the TypeScript store, which relays of both kinds share: a row
         // is claimable only when it is the head of its aggregate (no earlier unfinished row).
         let is_due = "(
-        o.status = 0
-     OR (o.status = 3 AND (o.next_retry_at IS NULL OR o.next_retry_at <= SYSUTCDATETIME()))
+        (o.status IN (0, 3) AND (o.next_retry_at IS NULL OR o.next_retry_at <= SYSUTCDATETIME()))
      OR (o.status = 1 AND o.claimed_at IS NOT NULL
            AND o.claimed_at <= DATEADD(MILLISECOND, -@P3, DATEADD(SECOND, -@P2, SYSUTCDATETIME())))
   )";
@@ -214,6 +216,9 @@ impl MssqlStore {
             )
         };
         let (found, confirmed) = (is_head("READUNCOMMITTED"), is_head("READCOMMITTEDLOCK"));
+        // Left to itself, the server sometimes reads every published row to find the due ones. It
+        // accepts this index only with a condition on `status` that matches the filter of the index.
+        let due_rows = format!("INDEX([IX_{}_claim_ready])", self.table);
         // READCOMMITTEDLOCK: under READ_COMMITTED_SNAPSHOT a plain read sees an older version.
         // OUTPUT INTO, because OUTPUT alone fails on a table with triggers.
         format!(
@@ -239,8 +244,9 @@ WHILE @round < 10
 BEGIN
   INSERT INTO @due (id)
   SELECT TOP (@P1) o.id
-  FROM {t} AS o WITH (READCOMMITTEDLOCK, READPAST)
-  WHERE {is_due}
+  FROM {t} AS o WITH (READCOMMITTEDLOCK, READPAST, {due_rows})
+  WHERE o.status IN (0, 1, 3)
+    AND {is_due}
     AND {found}
     AND NOT EXISTS (SELECT 1 FROM @due AS passed WHERE passed.id = o.id)
   ORDER BY o.id

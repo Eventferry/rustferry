@@ -310,12 +310,13 @@ What to know about this server:
 - **TLS.** eventferry turns on no TLS feature of `tiberius`, and without one the connection cannot be encrypted. The line above picks `rustls`, which the store was tried with. The default of `tiberius` is `native-tls`, which does not work with SQL Server on macOS.
 - **Transactions.** `tiberius` has no transaction type, so the compiler cannot check that you began one. The server does: without an open transaction `enqueue` writes nothing and returns an error.
 - **Your own pool.** `enqueue` takes any `tiberius` connection, so a pooled one works. Commit or roll back before you give it back, also after an error. `bb8` hands it on as it is, and the next user would then work inside your transaction.
-- **Payloads.** The table takes only a JSON object or array. For a bare string, number or `null`, `enqueue` returns an error and your transaction stays usable.
-- **The index `IX_<table>_agg_id_id`.** Claims name it, because another index could show a row twice or not at all while it changes. If it is dropped or renamed, every claim fails with error 308.
+- **Payloads.** The table takes only a JSON object or array. For a bare string, number or `null`, `enqueue` returns an error and your transaction stays usable. With `SET XACT_ABORT ON` it does not: SQL Server then rolls the whole transaction back, and what you write next is no longer part of one.
+- **The indexes `IX_<table>_agg_id_id` and `IX_<table>_claim_ready`.** Claims name both: over another index, the first check could see a row twice or not at all while it changes, and the search could read the whole table. If one is dropped or renamed, every claim fails with error 308. The migration SQL creates them again.
 - **Attempts.** A row that is taken over because its relay died counts one attempt, as in `@eventferry/mssql`. On the other databases it does not.
 - **Batch size.** One claim takes at most 1,000 rows, even if `Relay::batch_size` is higher. The relay goes on with the next ones at once.
 - **No wake-ups.** The relay finds new rows at its next poll, after 200 ms at most by default. Change that with `Relay::poll_interval`.
-- **What `tiberius` logs.** It logs every error of the server through `tracing`. Such a message can name a duplicate `message_id` or a value that is too long for its column, but not the payload.
+- **Half an emoji.** SQL Server also stores text that was cut inside a character, for example by `LEFT()` or by `slice()` in JavaScript. The store reads the broken half as `U+FFFD` (�) and sends the event. If it is written as an escape inside the JSON, see [difference 5](#where-the-rust-version-differs).
+- **What `tiberius` logs.** It logs every error of the server through `tracing`. Such a message can name a duplicate `message_id` or a value that is too long for its column, but not the payload. At the level `TRACE`, though, it logs every row it reads, payload included. Keep `tiberius` above that level, for example with the filter `tiberius=info`.
 
 ## Using it with the TypeScript packages
 
@@ -347,7 +348,7 @@ Five differences are deliberate:
 2. **`dlq-error-class`** holds the name of the Rust error, for example `MessageSizeTooLarge`. JavaScript class names do not exist here.
 3. **`dlq-error-stack`** is not sent. Rust errors carry no stack. The TypeScript relay sends it only when `includeStackTraces` is on, which is off by default.
 4. **Header order** is not part of the contract. Rust writes headers in alphabetical order.
-5. **JSON deeper than 128 levels, and numbers that do not fit an `f64`** (such as `1e400`), cannot be decoded. That row is logged and marked `dead` without a dead-letter copy. The rest of its batch goes on. The log names the row id and the table, never the payload.
+5. **JSON deeper than 128 levels, numbers that do not fit an `f64`** (such as `1e400`), **and half an emoji as an escape** (`"\ud83d"`, which `JSON.stringify` writes for text cut inside the emoji) cannot be decoded. The TypeScript relay sends such a row. Here the row is logged and marked `dead` without a dead-letter copy. The rest of its batch goes on. The log names the row id and the table, never the payload.
 
 Three smaller ones change no message: `purge_done` treats `max_rows` as an exact limit, while TypeScript stops after the statement that reaches it; the dead-letter copies of a batch go out together instead of one by one; and records put back after a fence are due after 1 second instead of at once.
 

@@ -4,7 +4,7 @@ All notable changes to this crate are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows [Semantic Versioning](https://semver.org/).
 An entry that can break your code starts with **Breaking:**.
 
-## [Unreleased]
+## [0.2.2] - 2026-12-25
 
 ### Added
 

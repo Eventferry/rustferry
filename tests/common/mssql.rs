@@ -45,6 +45,8 @@ impl TestDb {
                     .with_accept_eula()
                     .with_tag("2022-latest")
                     .with_env_var("MSSQL_MEMORY_LIMIT_MB", "3072")
+                    // Local time is not UTC, so a query that used it would fail here.
+                    .with_env_var("TZ", "Europe/Istanbul")
                     .start()
                     .await
                     .expect("start SQL Server");

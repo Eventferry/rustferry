@@ -1,13 +1,21 @@
 #![cfg(feature = "mssql")]
 
+#[path = "common/conformance.rs"]
+mod conformance;
 #[path = "common/mssql.rs"]
 mod ms;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
-use eventferry::OutboxMessage;
+use chrono::{DateTime, TimeDelta, Utc};
+use conformance::{ConformanceStore, Fixture, Write};
 use eventferry::mssql::{MssqlStore, create_migration_sql, create_retention_index_sql};
+use eventferry::{BoxError, OutboxMessage, OutboxStatus, OutboxStore};
+use futures_util::FutureExt;
+use futures_util::future::join_all;
 use ms::{Client, Database, TestDb, run};
 use serde_json::json;
 
@@ -39,6 +47,34 @@ both_databases!(
     trace_injector_adds_headers_without_replacing_the_callers,
     created_at_is_the_moment_of_the_enqueue,
     the_schema_is_used,
+    // the conformance kit
+    transactional_enqueue_is_atomic,
+    never_double_claims_under_concurrent_relays,
+    successor_waits_until_its_head_is_done_or_dead,
+    ordering_holds_across_concurrent_relays,
+    reaper_reclaims_a_stuck_row,
+    retry_then_dead_then_dlq,
+    dead_rows_are_never_revived,
+    // what the kit does not cover
+    an_open_business_transaction_blocks_no_relay,
+    a_record_never_passes_the_one_being_updated,
+    one_row_per_aggregate_while_writers_commit,
+    fifty_concurrent_claims_on_one_aggregate_return_one_row,
+    rows_locked_by_someone_else_are_passed_over,
+    a_deadlock_is_retried,
+    a_large_claim_is_capped,
+    a_reclaimed_row_counts_an_attempt,
+    a_retry_far_ahead_is_kept,
+    a_future_retry_time_is_not_claimable,
+    requeue_clears_the_claim_and_keeps_attempts,
+    late_failure_cannot_resurrect_a_done_row,
+    payload_values_round_trip,
+    claimed_records_come_back_in_id_order,
+    non_string_header_values_become_json_text,
+    sql_null_headers_read_as_empty,
+    an_undecodable_row_only_kills_itself,
+    schema_mismatch_is_an_error_and_changes_no_row,
+    empty_inputs_are_no_ops,
 );
 
 async fn setup(database: Database) -> (TestDb, Client, MssqlStore) {
@@ -184,4 +220,511 @@ async fn the_schema_is_used(database: Database) {
     assert_eq!(count(&mut client, &format!("sales.{}", db.table)).await, 1);
     assert_eq!(count(&mut client, &db.table).await, 0);
     assert!(store.schema("sales]").is_err());
+}
+
+// --- conformance kit -------------------------------------------------------
+
+impl ConformanceStore for MssqlStore {
+    async fn purge_done(&self, _older_than: Duration, _batch_size: u32) -> Result<u64, BoxError> {
+        Err("not written yet".into())
+    }
+}
+
+struct MsFixture {
+    db: TestDb,
+    business: String,
+}
+
+impl MsFixture {
+    async fn start(database: Database) -> Self {
+        let (db, mut client, _) = setup(database).await;
+        let business = format!("{}_business", db.table);
+        let ddl = format!("CREATE TABLE {business} (id NVARCHAR(64) PRIMARY KEY)");
+        run(&mut client, &ddl).await;
+        Self { db, business }
+    }
+}
+
+impl Fixture for MsFixture {
+    type Store = MssqlStore;
+    const ATTEMPTS_AFTER_RECLAIM: i32 = 1;
+
+    fn new_store(&self, claim_timeout: Option<Duration>) -> MssqlStore {
+        let store = MssqlStore::new(self.db.config.clone())
+            .table(&self.db.table)
+            .unwrap();
+        match claim_timeout {
+            Some(timeout) => store.claim_timeout(timeout),
+            None => store,
+        }
+    }
+
+    async fn write_in_transaction(&self, write: Write<'_>) {
+        let store = self.new_store(None);
+        let mut client = self.db.client().await;
+        client.begin_transaction().await.unwrap();
+        client
+            .execute(
+                format!("INSERT INTO {} (id) VALUES (@P1)", self.business),
+                &[&write.business_id],
+            )
+            .await
+            .unwrap();
+        for event in write.events {
+            store.enqueue(&mut client, event).await.unwrap();
+        }
+        if let Some(hook) = write.while_open {
+            hook.await;
+        }
+        if write.commit {
+            client.commit_transaction().await.unwrap();
+        } else {
+            client.rollback_transaction().await.unwrap();
+        }
+    }
+
+    async fn business_row_exists(&self, id: &str) -> bool {
+        let sql = format!("SELECT id FROM {} WHERE id = '{id}'", self.business);
+        !run(&mut self.db.client().await, &sql).await.is_empty()
+    }
+
+    async fn read_row(&self, id: i64) -> Option<(OutboxStatus, i32)> {
+        let sql = format!(
+            "SELECT status, attempts FROM {} WHERE id = {id}",
+            self.db.table
+        );
+        let rows = run(&mut self.db.client().await, &sql).await;
+        let row = rows.first()?;
+        let status: u8 = row.get("status").unwrap();
+        Some((
+            OutboxStatus::from_code(status.into()),
+            row.get("attempts").unwrap(),
+        ))
+    }
+}
+
+macro_rules! conformance_tests {
+    ($($name:ident),+ $(,)?) => {$(
+        async fn $name(database: Database) {
+            conformance::$name(&MsFixture::start(database).await).await;
+        }
+    )+};
+}
+
+conformance_tests!(
+    transactional_enqueue_is_atomic,
+    never_double_claims_under_concurrent_relays,
+    successor_waits_until_its_head_is_done_or_dead,
+    ordering_holds_across_concurrent_relays,
+    reaper_reclaims_a_stuck_row,
+    retry_then_dead_then_dlq,
+    dead_rows_are_never_revived,
+);
+
+// --- SQL Server specifics --------------------------------------------------
+
+fn event(aggregate_id: &str, n: i64) -> OutboxMessage {
+    OutboxMessage::new("orders", "order", aggregate_id, json!({ "n": n }))
+}
+
+async fn enqueue_all(client: &mut Client, store: &MssqlStore, messages: Vec<OutboxMessage>) {
+    client.begin_transaction().await.unwrap();
+    for m in messages {
+        store.enqueue(client, m).await.unwrap();
+    }
+    client.commit_transaction().await.unwrap();
+}
+
+/// `(status, attempts, claimed_at IS NULL)` of the one row of an aggregate.
+async fn row_state(client: &mut Client, table: &str, aggregate_id: &str) -> (u8, i32, bool) {
+    let sql = format!(
+        "SELECT status, attempts, claimed_at FROM {table} WHERE aggregate_id = '{aggregate_id}'"
+    );
+    let rows = run(client, &sql).await;
+    assert_eq!(rows.len(), 1);
+    let claimed_at: Option<DateTime<Utc>> = rows[0].get("claimed_at");
+    (
+        rows[0].get("status").unwrap(),
+        rows[0].get("attempts").unwrap(),
+        claimed_at.is_none(),
+    )
+}
+
+/// Inserts a row the way a foreign writer could: payload and headers as SQL expressions.
+async fn insert_raw(
+    client: &mut Client,
+    table: &str,
+    aggregate: &str,
+    payload: &str,
+    headers: &str,
+) {
+    let sql = format!(
+        "INSERT INTO {table} (message_id, aggregate_type, aggregate_id, topic, payload, headers)
+         VALUES (CONVERT(NVARCHAR(36), NEWID()), 'order', '{aggregate}', 'orders', {payload}, {headers})"
+    );
+    run(client, &sql).await;
+}
+
+/// A service may keep its transaction open for a while after it wrote an event. Only later events
+/// of the same aggregate have to wait for it.
+async fn an_open_business_transaction_blocks_no_relay(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    let mut open = db.client().await;
+    open.begin_transaction().await.unwrap();
+    store.enqueue(&mut open, event("A", 1)).await.unwrap();
+    let events = vec![event("A", 2), event("B", 1), event("C", 1)];
+    enqueue_all(&mut client, &store, events).await;
+
+    let relay = async {
+        let claimed = store.claim_batch(50).await.unwrap();
+        let aggregates: Vec<_> = claimed.iter().map(|r| r.aggregate_id.as_str()).collect();
+        assert_eq!(aggregates, ["B", "C"]);
+        store.mark_failed(claimed[0].id, Utc::now()).await.unwrap();
+        store.requeue(claimed[1].id, Utc::now()).await.unwrap();
+        store
+            .mark_done(&[claimed[0].id, claimed[1].id])
+            .await
+            .unwrap();
+    };
+    let done = tokio::time::timeout(Duration::from_secs(2), relay).await;
+    done.expect("no wait for the open transaction");
+
+    open.commit_transaction().await.unwrap();
+    let claimed = store.claim_batch(50).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].payload, json!({ "n": 1 }));
+}
+
+/// An UPDATE takes the row's index entry out for a moment and puts it back. A read without locks
+/// does not see the row then, and the claim would take the next event of the aggregate.
+async fn a_record_never_passes_the_one_being_updated(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    // Rows 1 to 50 are each the first of an aggregate, 51 to 100 the second.
+    let events = (0..100).map(|i| event(&format!("o-{}", i % 50), i / 50));
+    enqueue_all(&mut client, &store, events.collect()).await;
+    // Two states in which a row is unfinished and not due.
+    let flip = format!(
+        "UPDATE {t} SET status = 3, claimed_at = NULL, next_retry_at = DATEADD(HOUR, 1, SYSUTCDATETIME()) WHERE id <= 50;
+         UPDATE {t} SET status = 1, claimed_at = SYSUTCDATETIME(), next_retry_at = NULL WHERE id <= 50;",
+        t = db.table
+    );
+    run(&mut client, &flip).await;
+    let flips = format!(
+        "SET NOCOUNT ON; DECLARE @end DATETIME2 = DATEADD(SECOND, 5, SYSUTCDATETIME());
+         WHILE SYSUTCDATETIME() < @end BEGIN {flip} END"
+    );
+
+    let updating = AtomicBool::new(true);
+    let claims = AtomicUsize::new(0);
+    let relay = async || {
+        while updating.load(Ordering::Relaxed) {
+            let claimed = store.claim_batch(100).await.unwrap();
+            let before = claims.fetch_add(1, Ordering::Relaxed);
+            let ids: Vec<i64> = claimed.iter().map(|r| r.id).collect();
+            assert!(ids.is_empty(), "claimed {ids:?} after {before} claims");
+        }
+    };
+    tokio::join!(relay(), relay(), relay(), relay(), async {
+        run(&mut client, &flips).await;
+        updating.store(false, Ordering::Relaxed);
+    });
+    let claims = claims.into_inner();
+    assert!(claims >= 20, "only {claims} claims: no real contention");
+}
+
+async fn one_row_per_aggregate_while_writers_commit(database: Database) {
+    const WRITERS: usize = 6;
+    const RELAYS: usize = 4;
+    let (db, _, store) = setup(database).await;
+    let end = Instant::now() + Duration::from_secs(5);
+    let in_flight = Mutex::new(HashSet::new());
+    let (violations, published) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (db, store) = (&db, &store);
+
+    let writer = |w: usize| async move {
+        let mut client = db.client().await;
+        // Half of them write one event per transaction, the others three.
+        let per_transaction = [1, 3][w % 2];
+        let mut n = 0;
+        while Instant::now() < end {
+            // 9 in a row for an aggregate, 20 aggregates in turn.
+            let events =
+                (n..n + per_transaction).map(|n| event(&format!("w{w}-{}", (n / 9) % 20), n));
+            enqueue_all(&mut client, store, events.collect()).await;
+            n += per_transaction;
+        }
+    };
+    let relay = || async {
+        while Instant::now() < end {
+            let rows = store.claim_batch(50).await.unwrap();
+            for row in &rows {
+                if !in_flight.lock().unwrap().insert(row.aggregate_id.clone()) {
+                    violations.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            // Before `mark_done`, which lets another relay take the next row.
+            for row in &rows {
+                in_flight.lock().unwrap().remove(&row.aggregate_id);
+            }
+            let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+            store.mark_done(&ids).await.unwrap();
+            published.fetch_add(ids.len(), Ordering::Relaxed);
+        }
+    };
+
+    let mut tasks: Vec<_> = (0..WRITERS).map(|w| writer(w).boxed()).collect();
+    tasks.extend((0..RELAYS).map(|_| relay().boxed()));
+    join_all(tasks).await;
+
+    let (violations, published) = (violations.into_inner(), published.into_inner());
+    assert_eq!(violations, 0, "of {published} published rows");
+    assert!(published > 100, "only {published} rows: no real contention");
+}
+
+async fn fifty_concurrent_claims_on_one_aggregate_return_one_row(database: Database) {
+    let (_db, mut client, store) = setup(database).await;
+    // Repeated on fresh aggregates: one round alone rarely overlaps the claims.
+    for round in 0..20 {
+        let agg = format!("o-{round}");
+        let events = (0..5).map(|n| event(&agg, n)).collect();
+        enqueue_all(&mut client, &store, events).await;
+        let batches = join_all((0..50).map(|_| store.claim_batch(10))).await;
+        let got: Vec<_> = batches.into_iter().flat_map(|b| b.unwrap()).collect();
+        assert_eq!(got.len(), 1, "round {round}");
+        assert_eq!(got[0].payload, json!({ "n": 0 }));
+    }
+}
+
+async fn rows_locked_by_someone_else_are_passed_over(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    // A claim timeout longer than SQL Server can count means never.
+    let store = store.claim_timeout(Duration::MAX);
+    let events = (0..30).map(|i| event(&format!("o-{i}"), 1)).collect();
+    enqueue_all(&mut client, &store, events).await;
+    // An update lock does not keep readers away, so the claim finds these rows and cannot take them.
+    let lock = format!(
+        "BEGIN TRAN; SELECT id FROM {} WITH (UPDLOCK, ROWLOCK) WHERE id <= 20",
+        db.table
+    );
+    assert_eq!(run(&mut client, &lock).await.len(), 20);
+
+    let claimed = store.claim_batch(10).await.unwrap();
+    let ids: Vec<i64> = claimed.iter().map(|r| r.id).collect();
+    assert_eq!(ids, (21..=30).collect::<Vec<_>>());
+    assert!(store.claim_batch(10).await.unwrap().is_empty());
+    run(&mut client, "ROLLBACK").await;
+    assert_eq!(store.claim_batch(30).await.unwrap().len(), 20);
+}
+
+/// SQL Server ends a deadlock by rolling one side back. If that is `mark_done`, records that are
+/// already in Kafka would stay `processing` and go out a second time.
+async fn a_deadlock_is_retried(database: Database) {
+    let (db, mut other, store) = setup(database).await;
+    enqueue_all(&mut other, &store, vec![event("o-1", 1), event("o-2", 1)]).await;
+    let claimed = store.claim_batch(10).await.unwrap();
+    let ids: Vec<i64> = claimed.iter().map(|r| r.id).collect();
+    let touch = |id: i64| format!("UPDATE {} SET trace_id = 'x' WHERE id = {id}", db.table);
+
+    // The server rolls back the side with the lower priority.
+    run(&mut other, "SET DEADLOCK_PRIORITY HIGH; BEGIN TRAN").await;
+    run(&mut other, &touch(ids[1])).await;
+    let (done, ()) = tokio::join!(store.mark_done(&ids), async {
+        // By now `mark_done` holds the first row and waits for the second.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        run(&mut other, &touch(ids[0])).await;
+        run(&mut other, "COMMIT").await;
+    });
+    done.unwrap();
+    for aggregate in ["o-1", "o-2"] {
+        assert_eq!(row_state(&mut other, &db.table, aggregate).await.0, 2);
+    }
+}
+
+/// From about 2,500 rows on SQL Server locks the whole table for a claim, and callers that enqueue
+/// have to wait.
+async fn a_large_claim_is_capped(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    let burst = format!(
+        "INSERT INTO {} (message_id, aggregate_type, aggregate_id, topic, payload)
+         SELECT TOP (1500) CONVERT(NVARCHAR(36), NEWID()), 'order',
+                CONCAT('o-', ROW_NUMBER() OVER (ORDER BY (SELECT 1))), 'orders', '{{}}'
+         FROM sys.all_columns",
+        db.table
+    );
+    run(&mut client, &burst).await;
+    let table_locks = format!(
+        "SELECT SUM(index_lock_promotion_count)
+         FROM sys.dm_db_index_operational_stats(DB_ID(), OBJECT_ID('{}'), NULL, NULL)",
+        db.table
+    );
+    let before: Option<i64> = run(&mut client, &table_locks).await[0].get(0);
+    assert_eq!(store.claim_batch(5_000).await.unwrap().len(), 1_000);
+    assert_eq!(store.claim_batch(5_000).await.unwrap().len(), 500);
+    let after: Option<i64> = run(&mut client, &table_locks).await[0].get(0);
+    assert_eq!(after, before);
+}
+
+async fn a_reclaimed_row_counts_an_attempt(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    enqueue_all(&mut client, &store, vec![event("o-1", 1)]).await;
+    let mut claimed_ago = async |seconds: i32| {
+        let sql = format!(
+            "UPDATE {} SET status = 1, claimed_at = DATEADD(SECOND, -{seconds}, SYSUTCDATETIME())",
+            db.table
+        );
+        run(&mut client, &sql).await;
+        store.claim_batch(10).await.unwrap()
+    };
+    assert!(claimed_ago(55).await.is_empty()); // the timeout is 60 seconds by default
+    let claimed = claimed_ago(61).await;
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].attempts, 1);
+}
+
+/// The milliseconds of 60 days do not fit the INT that DATEADD takes.
+async fn a_retry_far_ahead_is_kept(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    enqueue_all(&mut client, &store, vec![event("o-1", 1)]).await;
+    let id = store.claim_batch(10).await.unwrap()[0].id;
+    let at = Utc::now() + TimeDelta::days(60);
+    store.mark_failed(id, at).await.unwrap();
+    let sql = format!("SELECT next_retry_at FROM {}", db.table);
+    let stored: DateTime<Utc> = run(&mut client, &sql).await[0].get(0).unwrap();
+    let off = (stored - at).num_milliseconds();
+    assert!(off.abs() < 5_000, "{off} ms off");
+}
+
+async fn a_future_retry_time_is_not_claimable(database: Database) {
+    let (_db, mut client, store) = setup(database).await;
+    enqueue_all(&mut client, &store, vec![event("o-1", 1), event("o-2", 1)]).await;
+    let claimed = store.claim_batch(10).await.unwrap();
+
+    let later = Utc::now() + TimeDelta::hours(1);
+    store.requeue(claimed[0].id, later).await.unwrap();
+    store.mark_failed(claimed[1].id, later).await.unwrap();
+    assert!(store.claim_batch(10).await.unwrap().is_empty());
+}
+
+async fn requeue_clears_the_claim_and_keeps_attempts(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    enqueue_all(&mut client, &store, vec![event("o-1", 1)]).await;
+    let id = store.claim_batch(10).await.unwrap()[0].id;
+    let state = row_state(&mut client, &db.table, "o-1").await;
+    assert_eq!(state, (1, 0, false));
+
+    store.requeue(id, Utc::now()).await.unwrap();
+    let state = row_state(&mut client, &db.table, "o-1").await;
+    assert_eq!(state, (3, 0, true));
+    assert_eq!(store.claim_batch(10).await.unwrap().len(), 1);
+}
+
+async fn late_failure_cannot_resurrect_a_done_row(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    enqueue_all(&mut client, &store, vec![event("o-1", 1)]).await;
+    let id = store.claim_batch(10).await.unwrap()[0].id;
+    store.mark_done(&[id]).await.unwrap();
+
+    let soon = Utc::now() + TimeDelta::seconds(1);
+    store.mark_failed(id, soon).await.unwrap();
+    store.mark_dead(id).await.unwrap();
+    store.requeue(id, soon).await.unwrap();
+
+    let (status, attempts, _) = row_state(&mut client, &db.table, "o-1").await;
+    assert_eq!((status, attempts), (2, 0));
+}
+
+async fn payload_values_round_trip(database: Database) {
+    let (_db, mut client, store) = setup(database).await;
+    let mut numbers = event("numbers", 0);
+    numbers.payload =
+        serde_json::from_str(r#"[1e20, 18446744073709551615, 0.1, "🎉", null]"#).unwrap();
+    let mut large = event("large", 0);
+    large.payload = json!({ "text": "ş🎉".repeat(200_000) });
+    let expected = [numbers.payload.clone(), large.payload.clone()];
+    enqueue_all(&mut client, &store, vec![numbers, large]).await;
+
+    let claimed = store.claim_batch(10).await.unwrap();
+    assert_eq!(claimed[0].payload, expected[0]);
+    assert!(claimed[1].payload == expected[1], "the large payload");
+}
+
+async fn claimed_records_come_back_in_id_order(database: Database) {
+    let (_db, mut client, store) = setup(database).await;
+    let aggregates: Vec<String> = (0..10).map(|i| format!("o-{i}")).collect();
+    let events = aggregates.iter().map(|a| event(a, 1)).collect();
+    enqueue_all(&mut client, &store, events).await;
+
+    let claimed = store.claim_batch(10).await.unwrap();
+    assert!(claimed.windows(2).all(|w| w[0].id < w[1].id));
+    let order: Vec<_> = claimed.iter().map(|r| r.aggregate_id.clone()).collect();
+    assert_eq!(order, aggregates);
+    assert!(claimed.iter().all(|r| r.status == OutboxStatus::Processing));
+}
+
+async fn non_string_header_values_become_json_text(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    let headers = r#"'{"retry": 3, "flag": true, "x": "y"}'"#;
+    insert_raw(&mut client, &db.table, "o-1", "'{}'", headers).await;
+
+    let claimed = store.claim_batch(10).await.unwrap();
+    let expected = BTreeMap::from([
+        ("flag".to_string(), "true".to_string()),
+        ("retry".to_string(), "3".to_string()),
+        ("x".to_string(), "y".to_string()),
+    ]);
+    assert_eq!(claimed[0].headers, expected);
+}
+
+async fn sql_null_headers_read_as_empty(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    let alter = format!(
+        "ALTER TABLE {} ALTER COLUMN headers NVARCHAR(MAX) NULL",
+        db.table
+    );
+    run(&mut client, &alter).await;
+    insert_raw(&mut client, &db.table, "o-1", "'{}'", "NULL").await;
+
+    let claimed = store.claim_batch(10).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert!(claimed[0].headers.is_empty());
+}
+
+async fn an_undecodable_row_only_kills_itself(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    insert_raw(&mut client, &db.table, "bad", "'{}'", "'[1]'").await;
+    insert_raw(&mut client, &db.table, "ok", "'{}'", "'{}'").await;
+
+    let claimed = store.claim_batch(10).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].aggregate_id, "ok");
+    let (status, attempts, _) = row_state(&mut client, &db.table, "bad").await;
+    assert_eq!((status, attempts), (4, 1));
+    let state = row_state(&mut client, &db.table, "ok").await;
+    assert_eq!(state, (1, 0, false));
+}
+
+async fn schema_mismatch_is_an_error_and_changes_no_row(database: Database) {
+    let (db, mut client, store) = setup(database).await;
+    enqueue_all(&mut client, &store, vec![event("o-1", 1)]).await;
+    let alter = format!("ALTER TABLE {} DROP COLUMN trace_id", db.table);
+    run(&mut client, &alter).await;
+
+    let error = store.claim_batch(10).await.unwrap_err().to_string();
+    assert!(error.contains("trace_id"), "{error}");
+    let state = row_state(&mut client, &db.table, "o-1").await;
+    assert_eq!(state, (0, 0, true));
+}
+
+async fn empty_inputs_are_no_ops(database: Database) {
+    let (_db, _, store) = setup(database).await;
+    assert!(store.claim_batch(0).await.unwrap().is_empty());
+    assert!(store.claim_batch(10).await.unwrap().is_empty());
+    store.mark_done(&[]).await.unwrap();
+
+    let now = Utc::now();
+    store.mark_done(&[999_999]).await.unwrap();
+    store.mark_failed(999_999, now).await.unwrap();
+    store.mark_dead(999_999).await.unwrap();
+    store.requeue(999_999, now).await.unwrap();
 }

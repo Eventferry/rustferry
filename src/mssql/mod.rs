@@ -1,5 +1,6 @@
 //! SQL Server outbox table and transactional enqueue (`mssql` feature).
 
+mod connections;
 mod migrations;
 mod store;
 

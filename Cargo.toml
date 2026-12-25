@@ -38,7 +38,7 @@ uuid = { version = "1", optional = true, features = ["v4"] }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
-testcontainers-modules = { version = "0.16", features = ["postgres", "kafka", "mysql", "mariadb"] }
+testcontainers-modules = { version = "0.16", features = ["postgres", "kafka", "mysql", "mariadb", "mssql_server"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tracing-subscriber = "0.3"
 

@@ -36,7 +36,7 @@
 //!
 //! * `postgres`: `PostgresStore`, `PostgresNotifyWaker` and the SQL for the table.
 //! * `mysql`: `MysqlStore` for MySQL and MariaDB, and the SQL for the table.
-//! * `kafka`: `KafkaPublisher` and `KafkaConfig`, on librdkafka.
+//! * `kafka`: `KafkaPublisher`, `KafkaAdmin` and `KafkaConfig`, on librdkafka.
 //! * `kafka-ssl`, `kafka-ssl-vendored`: TLS and SCRAM for Kafka, with the system's or a vendored OpenSSL.
 //! * `kafka-zstd`: the `zstd` compression codec.
 //!

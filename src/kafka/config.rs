@@ -65,7 +65,8 @@ pub struct KafkaConfig {
     pub auto_recover_from_fence: bool,
     /// Limits each of these on its own: reaching a broker, listing the topics for
     /// [`validate_topics`](Self::validate_topics), taking over the transactional id, and committing or
-    /// aborting a transaction. Defaults to 10 seconds.
+    /// aborting a transaction. Also each step of [`KafkaAdmin::ensure_topics`](super::KafkaAdmin::ensure_topics).
+    /// Defaults to 10 seconds.
     pub connect_timeout: Duration,
     /// Topics that must exist when the publisher connects, dead-letter topic included. Empty (the
     /// default) checks nothing.

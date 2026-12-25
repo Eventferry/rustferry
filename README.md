@@ -33,9 +33,10 @@ What it does:
 - Kafka publisher on librdkafka: idempotent by default, optional transactional producer.
 - Retries with backoff, an error taxonomy, and a dead-letter topic.
 - Postgres `LISTEN`/`NOTIFY` wake-ups, so the relay need not wait for its poll interval.
+- Topics created at the start, a check that they exist, and a health check for Kafka.
 - Purging of old `done` rows, and trace headers through a hook.
 
-Planned: SQL Server, WAL and binlog streaming, topic management, Schema Registry and AWS MSK IAM.
+Planned: SQL Server, WAL and binlog streaming, Schema Registry and AWS MSK IAM.
 
 Tested against Postgres 16, MySQL 8.0, MariaDB 10.11, Apache Kafka 3.8 and Redpanda.
 
@@ -59,7 +60,7 @@ Cargo features, none on by default:
 | --- | --- |
 | `postgres` | `PostgresStore`, `PostgresNotifyWaker` and the SQL for the table, the notify trigger and the retention index. |
 | `mysql` | `MysqlStore` for MySQL and MariaDB, and the SQL for the table and the retention index. Since 0.2.0. |
-| `kafka` | `KafkaPublisher` and `KafkaConfig`. librdkafka is compiled from source, so you need a C toolchain and the first build takes a while. |
+| `kafka` | `KafkaPublisher`, `KafkaAdmin` and `KafkaConfig`. librdkafka is compiled from source, so you need a C toolchain and the first build takes a while. |
 | `kafka-ssl` | TLS, and SASL with SCRAM, to the brokers. Links OpenSSL from your system. |
 | `kafka-ssl-vendored` | The same, with OpenSSL built from source. |
 | `kafka-zstd` | The `zstd` compression codec. |
@@ -70,10 +71,10 @@ The minimum Rust version is 1.94.
 
 ## Quick start
 
-This is [`examples/orders.rs`](./examples/orders.rs). It writes an order and its event in one transaction, then runs the relay until Ctrl-C.
+This is [`examples/orders.rs`](./examples/orders.rs). It creates the tables and the topics, writes an order and its event in one transaction, then runs the relay until Ctrl-C.
 
 ```rust,no_run
-use eventferry::kafka::{KafkaConfig, KafkaPublisher};
+use eventferry::kafka::{KafkaAdmin, KafkaConfig, KafkaPublisher, TopicSpec};
 use eventferry::postgres::{PostgresStore, create_migration_sql};
 use eventferry::{BoxError, OutboxMessage, OutboxRecord, Relay, RelayHooks};
 use serde_json::json;
@@ -106,6 +107,12 @@ async fn main() -> Result<(), BoxError> {
     .await?;
     let store = PostgresStore::new(pool.clone()).table("orders_outbox")?;
 
+    // Create the topics that are missing. Partitions and replication are the broker's defaults here.
+    let kafka = KafkaConfig::new(std::env::var("KAFKA_BROKERS")?.split(','));
+    KafkaAdmin::new(kafka.clone())
+        .ensure_topics([TopicSpec::new("orders"), TopicSpec::new("orders.dlq")])
+        .await?;
+
     // The order and its event commit together, or not at all.
     let mut tx = pool.begin().await?;
     let id: String = sqlx::query_scalar(
@@ -120,9 +127,7 @@ async fn main() -> Result<(), BoxError> {
     tx.commit().await?;
 
     // Ferry the outbox to Kafka until Ctrl-C. The batch in hand is finished first.
-    let brokers = std::env::var("KAFKA_BROKERS")?;
-    let publisher = KafkaPublisher::new(KafkaConfig::new(brokers.split(',')));
-    Relay::new(store, publisher)
+    Relay::new(store, KafkaPublisher::new(kafka))
         .dlq_topic("orders.dlq")
         .hooks(Log)
         .run_until(async {
@@ -140,7 +145,7 @@ KAFKA_BROKERS=localhost:9092 \
 cargo run --example orders --features postgres,kafka
 ```
 
-The topics `orders` and `orders.dlq` must exist, unless your broker creates topics by itself. A missing topic is a retriable error: the record is tried again with backoff. If `orders` is missing, the record goes to `orders.dlq` once the attempts are used up, and is marked `dead`. If `orders.dlq` is missing too, that copy fails as well. The record is then not marked `dead`: it stays in the outbox and is tried again every `RetryConfig::max` (30 seconds by default), for ever.
+The topics must exist, unless your broker creates topics by itself. Here `ensure_topics` creates them; see [Topics and health checks](#topics-and-health-checks), also for a check at the start. A topic that is missing all the same is a retriable error: the record is tried again with backoff. If `orders` is missing, the record goes to `orders.dlq` once the attempts are used up, and is marked `dead`. If `orders.dlq` is missing too, that copy fails as well. The record is then not marked `dead`: it stays in the outbox and is tried again every `RetryConfig::max` (30 seconds by default), for ever.
 
 In a real service the `enqueue` call sits inside your own business transaction, and the relay runs in a separate task or process. `run_until` stops cleanly: the running batch finishes, then the publisher disconnects. Dropping the future of `run` instead can cut a batch short, and its rows are sent again after the claim timeout.
 
@@ -152,7 +157,7 @@ The relay logs through the [`tracing`](https://docs.rs/tracing) crate: a warning
 
 A database that is away, or a Kafka that goes away later, does not end the relay: it logs the error and goes on. Two things do end it, and `run` and `run_until` then return an error:
 
-- The publisher cannot connect at the start: Kafka is not reachable within `connect_timeout` (10 seconds by default), or a setting is wrong.
+- The publisher cannot connect at the start: Kafka is not reachable within `connect_timeout` (10 seconds by default), a setting is wrong, or a topic in `validate_topics` is missing.
 - Another instance has taken over its `transactional_id` (a fence, see [Delivery](#delivery)).
 
 So watch the task that runs the relay, and build a new relay to go on:
@@ -369,6 +374,7 @@ How the options of the TypeScript `KafkaPublisher` map to librdkafka keys, and w
 | `transactional`, `transactionalId` | `transactional.id` | off. Set the field `transactional_id` to a string; there is no callable form. |
 | `transactionTimeoutMs` | `transaction.timeout.ms` | `60000` when `transactional_id` is set |
 | `autoRecoverFromFence` | none | `false` (field `auto_recover_from_fence`) |
+| `validateTopicsOnConnect` | none | empty (field `validate_topics`) |
 | `deliveryTimeoutMs` | `message.timeout.ms` (alias `delivery.timeout.ms`) | `20000` |
 | `requestTimeoutMs` | `request.timeout.ms` | librdkafka's default |
 | `lingerMs` | `linger.ms` | librdkafka's default |
@@ -386,11 +392,62 @@ How the options of the TypeScript `KafkaPublisher` map to librdkafka keys, and w
 | `rawProducerConfig` | any key | `KafkaConfig::set` |
 | `onStats`, `statsIntervalMs` | none | not available yet |
 
-TypeScript options without a row: `logger`, `hooks` and `tracer` have counterparts under other names. The publisher and the relay log through the `tracing` crate, and the publisher opens spans with it; `RelayHooks` on the `Relay` reports publishes, failures and dead records to your code. The publisher hooks `onConnect`, `onDisconnect`, `onTransactionAbort` and `onProducerFenced` have no counterpart. `driver`, `customDriver`, `customPartitioner`, `rawKafkaJsProducerConfig`, `validateTopicsOnConnect` and `admin()` do not exist here: there is one driver, and topic management is planned. `connect_timeout` is a field only Rust has: it limits reaching a broker, taking over the transactional id and committing or aborting a transaction, and defaults to 10 seconds.
+TypeScript options without a row: `logger`, `hooks` and `tracer` have counterparts under other names. The publisher and the relay log through the `tracing` crate, and the publisher opens spans with it; `RelayHooks` on the `Relay` reports publishes, failures and dead records to your code. The publisher hooks `onConnect`, `onDisconnect`, `onTransactionAbort` and `onProducerFenced` have no counterpart. `driver`, `customDriver`, `customPartitioner`, `rawKafkaJsProducerConfig` and `admin()` do not exist here: there is one driver, and `rdkafka` has an `AdminClient` of its own. The methods `ensureTopics()` and `healthCheck()` are on [`KafkaAdmin`](#topics-and-health-checks) instead of the publisher; `growPartitions` is set for each topic. `connect_timeout` is a field only Rust has: it limits reaching a broker, listing topics, taking over the transactional id, committing or aborting a transaction, and each step of `ensure_topics`, and defaults to 10 seconds.
 
 `deliveryTimeoutMs` is 20 seconds here on purpose. A record that is not delivered by then fails, well before the 60 second claim timeout lets another relay take it. If you raise it, read the "Time limits" section first.
 
 The publisher never picks a partition itself. It sends every record with a key and lets `murmur2_random` hash it, so one aggregate lands on one partition. Both drivers of the TypeScript publisher (`kafkajs` and `confluent`) use the same hash with their default settings, so they pick the same partition (checked in the source of `@confluentinc/kafka-javascript` 1.9.1; the interop tests cover the default `kafkajs` driver). The kafkajs option `partitioner: "legacy"` hashes differently.
+
+## Topics and health checks
+
+`KafkaAdmin` takes the same settings as the publisher and stays in your hands while the relay runs.
+
+```rust,no_run
+use std::time::Duration;
+
+use eventferry::kafka::{KafkaAdmin, KafkaConfig, KafkaPublisher, TopicSpec};
+use eventferry::postgres::PostgresStore;
+use eventferry::{BoxError, Relay};
+
+async fn run(store: PostgresStore, mut config: KafkaConfig) -> Result<(), BoxError> {
+    let admin = KafkaAdmin::new(config.clone());
+    admin
+        .ensure_topics([
+            TopicSpec::new("orders").partitions(12).replication_factor(3),
+            TopicSpec::new("orders.dlq").set("retention.ms", "2592000000"), // 30 days
+        ])
+        .await?;
+
+    // Not needed after `ensure_topics`; for a service that may not create topics itself.
+    config.validate_topics = vec!["orders".into(), "orders.dlq".into()];
+    let relay = Relay::new(store, KafkaPublisher::new(config)).dlq_topic("orders.dlq");
+    tokio::spawn(relay.run()); // watch this task, see "When the relay ends"
+
+    // In your readiness endpoint:
+    let latency = admin.health_check(Duration::from_secs(5)).await?;
+    println!("Kafka answered after {latency:?}");
+    Ok(())
+}
+```
+
+**`ensure_topics`** creates the topics that are missing.
+
+- What a `TopicSpec` leaves out is the broker's default. For the partitions and the replication factor this needs Kafka 2.4 or later.
+- It leaves an existing topic as it is: its settings, its replication factor and, unless you ask, its partitions.
+- `TopicSpec::grow_partitions` adds partitions to an existing topic that has fewer than you want. It never takes any away. **Growing can break the order.** Kafka picks the partition from the key and the number of partitions. The old events of an aggregate stay where they are, its new ones may go to another partition, and a consumer can then read a new one first. To keep it, stop the relays and let the consumers read everything before the topic grows, or choose enough partitions from the start.
+- All instances of a service may call it at once when they start.
+- If a topic fails, the others are still prepared. The error names each that failed, with the reason.
+- With ACLs, the client needs `Describe` on the topics, `Create` for the missing ones and `Alter` to grow one.
+
+**`validate_topics`** is a list of topics that must exist when the publisher connects. If one is missing, the relay ends before it has claimed a row, and the error names every missing one. The check comes before the publisher takes over its `transactional_id`, so a new instance with a typo in its settings does not throw the running one out. It is made at the start only: a topic that is deleted later does not stop the relay when it has to connect again. A topic the client may not describe counts as missing. The check itself never creates a topic, even if your broker does so by itself.
+
+**`health_check`** opens a new connection, asks for the cluster id and returns how long that took. It shows that Kafka can be reached and accepts the login, not that a topic can be written to.
+
+- Use it for readiness, not for liveness. During a Kafka outage a liveness check would restart your service again and again, which helps nobody.
+- Its timeout covers connecting too. A wrong password shows only when the timeout is over, because librdkafka keeps trying; the error then gives the reason.
+- Ask every few seconds, not on every request, because each call opens a connection.
+
+For anything else, such as listing or deleting topics, use the `AdminClient` of `rdkafka`.
 
 ## Consuming the events
 

@@ -6,7 +6,7 @@
 //! cargo run --example orders --features postgres,kafka
 //! ```
 
-use eventferry::kafka::{KafkaConfig, KafkaPublisher};
+use eventferry::kafka::{KafkaAdmin, KafkaConfig, KafkaPublisher, TopicSpec};
 use eventferry::postgres::{PostgresStore, create_migration_sql};
 use eventferry::{BoxError, OutboxMessage, OutboxRecord, Relay, RelayHooks};
 use serde_json::json;
@@ -39,6 +39,12 @@ async fn main() -> Result<(), BoxError> {
     .await?;
     let store = PostgresStore::new(pool.clone()).table("orders_outbox")?;
 
+    // Create the topics that are missing. Partitions and replication are the broker's defaults here.
+    let kafka = KafkaConfig::new(std::env::var("KAFKA_BROKERS")?.split(','));
+    KafkaAdmin::new(kafka.clone())
+        .ensure_topics([TopicSpec::new("orders"), TopicSpec::new("orders.dlq")])
+        .await?;
+
     // The order and its event commit together, or not at all.
     let mut tx = pool.begin().await?;
     let id: String = sqlx::query_scalar(
@@ -53,9 +59,7 @@ async fn main() -> Result<(), BoxError> {
     tx.commit().await?;
 
     // Ferry the outbox to Kafka until Ctrl-C. The batch in hand is finished first.
-    let brokers = std::env::var("KAFKA_BROKERS")?;
-    let publisher = KafkaPublisher::new(KafkaConfig::new(brokers.split(',')));
-    Relay::new(store, publisher)
+    Relay::new(store, KafkaPublisher::new(kafka))
         .dlq_topic("orders.dlq")
         .hooks(Log)
         .run_until(async {

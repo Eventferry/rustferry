@@ -4,6 +4,13 @@ All notable changes to this crate are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows [Semantic Versioning](https://semver.org/).
 An entry that can break your code starts with **Breaking:**.
 
+## [Unreleased]
+
+### Added
+
+- SQL Server 2016 SP1 and later (`mssql` feature, on `tiberius` 0.13): `MssqlStore` with transactional `enqueue`, claims, acknowledgements and `purge_done`; the SQL for the table and the retention index, identical to the TypeScript output. Relays of both kinds can share one table; use `@eventferry/mssql` 1.2.8 or later next to it, because the claims of older versions wait for every open transaction that has written an event. Tested on SQL Server 2022.
+- The cross-tests in `interop/` also run on SQL Server.
+
 ## [0.2.1] - 2026-12-25
 
 ### Added

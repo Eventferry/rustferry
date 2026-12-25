@@ -24,6 +24,7 @@ jobs:
       - run: cargo check --no-default-features
       - run: cargo check --features postgres
       - run: cargo check --features mysql
+      - run: cargo check --features mssql
       - run: cargo check --features kafka
       - run: cargo doc --all-features --no-deps
         env:
@@ -60,6 +61,6 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: interop/package-lock.json
-      - run: cargo build --example interop --features postgres,mysql,kafka
+      - run: cargo build --example interop --features postgres,mysql,mssql,kafka
       - run: npm --prefix interop ci
       - run: npm --prefix interop test

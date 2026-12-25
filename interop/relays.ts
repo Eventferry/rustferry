@@ -11,7 +11,7 @@ export function rustBin(): string {
   if (!bin) {
     throw new Error(
       "EVENTFERRY_INTEROP_BIN is not set. Build the binary with " +
-        "`cargo build --example interop --features postgres,mysql,kafka` and point the variable at it; " +
+        "`cargo build --example interop --features postgres,mysql,mssql,kafka` and point the variable at it; " +
         "these tests never skip the Rust side.",
     );
   }
@@ -37,7 +37,7 @@ export interface RunningRelay {
 
 /**
  * Runs the binary to completion with `stdin`; resolves with its stdout. For `ddl` and `enqueue`.
- * The scheme of `url` selects the database.
+ * `url` selects the database, by its scheme or as a connection string of SQL Server.
  */
 export function rust(url: string, args: string[], stdin = ""): Promise<string> {
   return new Promise((resolve, reject) => {

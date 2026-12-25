@@ -1,6 +1,8 @@
 import { PostgreSqlContainer } from "@testcontainers/postgresql";
 import { RedpandaContainer } from "@testcontainers/redpanda";
+import mssql from "mssql";
 import { createConnection } from "mysql2/promise";
+import { randomBytes } from "node:crypto";
 import { GenericContainer, type StartedTestContainer } from "testcontainers";
 
 let started: StartedTestContainer[] = [];
@@ -10,6 +12,8 @@ const POSTGRES_IMAGE = "postgres:16-alpine";
 const REDPANDA_IMAGE = "redpandadata/redpanda:v26.3.2";
 const MYSQL_IMAGE = "mysql:8.0";
 const MARIADB_IMAGE = "mariadb:10.11";
+// Microsoft pins by cumulative update; this tag is the newest one of SQL Server 2022.
+const MSSQL_IMAGE = "mcr.microsoft.com/mssql/server:2022-latest";
 
 /**
  * testcontainers reads the port bindings once, right after the start, and throws this when a
@@ -57,6 +61,40 @@ async function startMysql(image: string): Promise<string> {
   }
 }
 
+/** Starts SQL Server and returns a connection string that both drivers read. */
+async function startMssql(): Promise<string> {
+  const password = `Aa1!${randomBytes(12).toString("hex")}`; // the server wants all four kinds
+  const container = await startWithRetry(() =>
+    new GenericContainer(MSSQL_IMAGE)
+      .withEnvironment({
+        ACCEPT_EULA: "Y",
+        MSSQL_SA_PASSWORD: password,
+        MSSQL_MEMORY_LIMIT_MB: "2048",
+        TZ: "Europe/Istanbul", // not UTC: both relays must use the server's UTC clock
+      })
+      .withExposedPorts(1433)
+      .withStartupTimeout(120_000)
+      .start(),
+  );
+  started.push(container);
+  const url =
+    `Server=${container.getHost()},${container.getMappedPort(1433)};Database=master;` +
+    `User Id=sa;Password=${password};Encrypt=false;TrustServerCertificate=true`;
+  // The port is open before the server can log anyone in.
+  const deadline = Date.now() + 120_000;
+  for (;;) {
+    try {
+      const pool = await new mssql.ConnectionPool(url).connect();
+      await pool.request().batch("CREATE SCHEMA sales");
+      await pool.close();
+      return url;
+    } catch (e) {
+      if (Date.now() > deadline) throw e;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+}
+
 async function startPostgres(): Promise<string> {
   const pg = await startWithRetry(() => new PostgreSqlContainer(POSTGRES_IMAGE).start());
   started.push(pg);
@@ -79,6 +117,7 @@ export async function setup(): Promise<void> {
     startPostgres(),
     startMysql(MYSQL_IMAGE),
     startMysql(MARIADB_IMAGE),
+    startMssql(),
     startRedpanda(),
   ]);
   const failed = results.find((r) => r.status === "rejected");
@@ -86,7 +125,7 @@ export async function setup(): Promise<void> {
     await teardown(); // vitest does not call it when setup throws
     throw failed.reason;
   }
-  const names = ["PG_URL", "MYSQL_URL", "MARIADB_URL", "KAFKA_BROKERS"];
+  const names = ["PG_URL", "MYSQL_URL", "MARIADB_URL", "MSSQL_URL", "KAFKA_BROKERS"];
   results.forEach((r, i) => (process.env[names[i]!] = (r as PromiseFulfilledResult<string>).value));
 }
 

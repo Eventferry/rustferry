@@ -4,10 +4,10 @@ version = "0.2.1"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
-description = "Transactional outbox for Postgres, MySQL, MariaDB and Kafka, wire-compatible with the eventferry npm packages."
+description = "Transactional outbox for Postgres, MySQL, MariaDB, SQL Server and Kafka, wire-compatible with the eventferry npm packages."
 repository = "https://github.com/Eventferry/rustferry"
 readme = "README.md"
-keywords = ["outbox", "kafka", "postgres", "mysql", "events"]
+keywords = ["outbox", "kafka", "postgres", "mysql", "mssql"]
 categories = ["database", "asynchronous"]
 include = ["/src/**", "/examples/orders.rs", "/README.md", "/CHANGELOG.md", "/LICENSE", "!._*"]
 
@@ -15,6 +15,7 @@ include = ["/src/**", "/examples/orders.rs", "/README.md", "/CHANGELOG.md", "/LI
 default = []
 postgres = ["dep:sqlx", "sqlx/postgres"]
 mysql = ["dep:sqlx", "sqlx/mysql", "dep:uuid"]
+mssql = ["dep:tiberius", "dep:tokio-util", "dep:uuid", "tokio/net", "futures-util/io"]
 kafka = ["dep:rdkafka"]
 kafka-ssl = ["kafka", "rdkafka/ssl"]
 kafka-ssl-vendored = ["kafka", "rdkafka/ssl-vendored"]
@@ -31,11 +32,13 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
 rdkafka = { version = "0.40", optional = true }
 sqlx = { version = "0.9", optional = true, default-features = false, features = ["runtime-tokio", "chrono"] }
+tiberius = { version = "0.13", optional = true, default-features = false, features = ["tds73", "chrono"] }
+tokio-util = { version = "0.7", optional = true, features = ["compat"] }
 uuid = { version = "1", optional = true, features = ["v4"] }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
-testcontainers-modules = { version = "0.16", features = ["postgres", "kafka", "mysql", "mariadb"] }
+testcontainers-modules = { version = "0.16", features = ["postgres", "kafka", "mysql", "mariadb", "mssql_server"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tracing-subscriber = "0.3"
 
@@ -45,7 +48,7 @@ required-features = ["postgres", "kafka"]
 
 [[example]]
 name = "interop"
-required-features = ["postgres", "mysql", "kafka"]
+required-features = ["postgres", "mysql", "mssql", "kafka"]
 
 [package.metadata.docs.rs]
-features = ["postgres", "mysql", "kafka"]
+features = ["postgres", "mysql", "mssql", "kafka"]

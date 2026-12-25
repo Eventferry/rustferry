@@ -46,6 +46,10 @@ pub struct Write<'a> {
 pub trait Fixture: Sync {
     type Store: ConformanceStore;
 
+    /// `attempts` of a row that the reaper took back once. The SQL Server packages count that
+    /// as a failed attempt, the others do not.
+    const ATTEMPTS_AFTER_RECLAIM: i32 = 0;
+
     /// A new store on this fixture's outbox. One instance per simulated relay.
     fn new_store(&self, claim_timeout: Option<Duration>) -> Self::Store;
     /// In ONE database transaction: insert the business row, enqueue every event, await
@@ -320,7 +324,7 @@ pub async fn reaper_reclaims_a_stuck_row<F: Fixture>(fx: &F) {
     survivor.mark_done(&[claimed[0].id]).await.unwrap();
     assert_eq!(
         fx.read_row(claimed[0].id).await,
-        Some((OutboxStatus::Done, 0))
+        Some((OutboxStatus::Done, F::ATTEMPTS_AFTER_RECLAIM))
     );
 }
 

@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  <b>Transactional outbox for Postgres, MySQL, MariaDB and Kafka.</b><br>
+  <b>Transactional outbox for Postgres, MySQL, MariaDB, SQL Server and Kafka.</b><br>
   Write your data and your events in one database transaction.<br>
   eventferry ferries the events to Kafka, at least once and in order per aggregate.
 </p>
@@ -29,16 +29,16 @@ This is the Rust version of [eventferry](https://github.com/Eventferry/eventferr
 
 What it does:
 
-- Postgres store, and one for MySQL and MariaDB: `enqueue` inside your transaction, claims with `FOR UPDATE SKIP LOCKED`, any number of relays per table.
+- Stores for Postgres, for MySQL and MariaDB, and for SQL Server: `enqueue` inside your transaction, claims that pass over rows another relay holds, any number of relays per table.
 - Kafka publisher on librdkafka: idempotent by default, optional transactional producer.
 - Retries with backoff, an error taxonomy, and a dead-letter topic.
 - Postgres `LISTEN`/`NOTIFY` wake-ups, so the relay need not wait for its poll interval.
 - Topics created at the start, a check that they exist, and a health check for Kafka.
 - Purging of old `done` rows, and trace headers through a hook.
 
-Planned: SQL Server, WAL and binlog streaming, Schema Registry and AWS MSK IAM.
+Planned: WAL and binlog streaming, Schema Registry and AWS MSK IAM.
 
-Tested against Postgres 16, MySQL 8.0, MariaDB 10.11, Apache Kafka 3.8 and Redpanda.
+Tested against Postgres 16, MySQL 8.0, MariaDB 10.11, SQL Server 2022, Apache Kafka 3.8 and Redpanda.
 
 ## Installation
 
@@ -50,7 +50,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 serde_json = "1"
 ```
 
-eventferry takes a `sqlx::Transaction`, so your `sqlx` must be the same 0.9 release line. It enables no TLS feature of its own. Pick one for your database connection: `tls-rustls` or `tls-native-tls`. For MySQL or MariaDB, write `mysql` instead of `postgres` in both feature lists.
+eventferry takes a `sqlx::Transaction`, so your `sqlx` must be the same 0.9 release line. It enables no TLS feature of its own. Pick one for your database connection: `tls-rustls` or `tls-native-tls`. For MySQL or MariaDB, write `mysql` instead of `postgres` in both feature lists. SQL Server uses another driver, see [SQL Server](#sql-server).
 
 eventferry turns on the features `preserve_order` and `float_roundtrip` of `serde_json`, and Cargo then applies them to your whole build: a `serde_json::Map` keeps the order in which its keys were inserted, instead of sorting them.
 
@@ -60,6 +60,7 @@ Cargo features, none on by default:
 | --- | --- |
 | `postgres` | `PostgresStore`, `PostgresNotifyWaker` and the SQL for the table, the notify trigger and the retention index. |
 | `mysql` | `MysqlStore` for MySQL and MariaDB, and the SQL for the table and the retention index. Since 0.2.0. |
+| `mssql` | `MssqlStore` for SQL Server, and the SQL for the table and the retention index. Since 0.2.2. |
 | `kafka` | `KafkaPublisher`, `KafkaAdmin` and `KafkaConfig`. librdkafka is compiled from source, so you need a C toolchain and the first build takes a while. |
 | `kafka-ssl` | TLS, and SASL with SCRAM, to the brokers. Links OpenSSL from your system. |
 | `kafka-ssl-vendored` | The same, with OpenSSL built from source. |
@@ -151,7 +152,7 @@ In a real service the `enqueue` call sits inside your own business transaction, 
 
 The relay logs through the [`tracing`](https://docs.rs/tracing) crate: a warning for every failed publish, an error for every record it marks `dead`, never the payload. Install a subscriber, such as `tracing-subscriber`, or you will not see them. `RelayHooks` are for more than logging, such as metrics. A hook must not panic: that ends the relay.
 
-`create_migration_sql` is safe to run repeatedly. Table and channel names must match `^[a-zA-Z_][a-zA-Z0-9_]*$`; anything else is refused before it reaches SQL.
+`create_migration_sql` is safe to run repeatedly. Table, schema and channel names must match `^[a-zA-Z_][a-zA-Z0-9_]*$`; anything else is refused before it reaches SQL.
 
 ### When the relay ends
 
@@ -259,6 +260,64 @@ What to know about these servers:
 - **`purge_done` and the binlog.** It deletes under `READ COMMITTED`, which a server with `binlog_format=STATEMENT` refuses. `ROW`, the default of MySQL, and `MIXED`, the default of MariaDB, both work.
 - **Deadlocks.** InnoDB can end one by rolling back either side. The store repeats its own statements then. Your own transactions need the same care as always.
 
+## SQL Server
+
+`MssqlStore` works on `tiberius` 0.13, because `sqlx` has no driver for SQL Server. Turn on the feature `mssql` and add the driver next to it, in place of `sqlx`:
+
+```toml
+tiberius = { version = "0.13", default-features = false, features = ["rustls"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+```
+
+This page holds for SQL Server too, except for the notify trigger and the waker, which only Postgres has, and for the points below.
+
+```rust,no_run
+use eventferry::kafka::{KafkaConfig, KafkaPublisher};
+use eventferry::mssql::{MssqlStore, create_migration_sql};
+use eventferry::{BoxError, OutboxMessage, Relay};
+use serde_json::json;
+use tiberius::{Client, Config};
+use tokio::net::TcpStream;
+use tokio_util::compat::TokioAsyncWriteCompatExt;
+
+async fn run(connection_string: &str) -> Result<(), BoxError> {
+    let config = Config::from_ado_string(connection_string)?;
+    let tcp = TcpStream::connect(config.get_addr()).await?;
+    tcp.set_nodelay(true)?;
+    let mut client = Client::connect(config.clone(), tcp.compat_write()).await?;
+    client
+        .simple_query(create_migration_sql("orders_outbox", "dbo")?)
+        .await?
+        .into_results()
+        .await?;
+    // The store opens its own connections with the same settings.
+    let store = MssqlStore::new(config).table("orders_outbox")?;
+
+    client.begin_transaction().await?;
+    // ... write your business rows here ...
+    let event = OutboxMessage::new("orders", "order", "order-1", json!({ "id": "order-1" }));
+    store.enqueue(&mut client, event).await?;
+    client.commit_transaction().await?;
+
+    let publisher = KafkaPublisher::new(KafkaConfig::new(["localhost:9092"]));
+    Relay::new(store, publisher).dlq_topic("orders.dlq").run().await
+}
+```
+
+What to know about this server:
+
+- **Versions.** The SQL needs SQL Server 2016 SP1 or later, with compatibility level 130 or higher. The tests run on SQL Server 2022, with `READ_COMMITTED_SNAPSHOT` off and on. Azure SQL and other versions are not tested.
+- **TLS.** eventferry turns on no TLS feature of `tiberius`, and without one the connection cannot be encrypted. The line above picks `rustls`, which the store was tried with. The default of `tiberius` is `native-tls`, which does not work with SQL Server on macOS.
+- **Transactions.** `tiberius` has no transaction type, so the compiler cannot check that you began one. The server does: without an open transaction `enqueue` writes nothing and returns an error.
+- **Your own pool.** `enqueue` takes any `tiberius` connection, so a pooled one works. Commit or roll back before you give it back, also after an error. `bb8` hands it on as it is, and the next user would then work inside your transaction.
+- **Payloads.** The table takes only a JSON object or array. For a bare string, number or `null`, `enqueue` returns an error and your transaction stays usable. With `SET XACT_ABORT ON` it does not: SQL Server then rolls the whole transaction back, and what you write next is no longer part of one.
+- **The indexes `IX_<table>_agg_id_id` and `IX_<table>_claim_ready`.** Claims name both: over another index, the first check could see a row twice or not at all while it changes, and the search could read the whole table. If one is dropped or renamed, every claim fails with error 308. The migration SQL creates them again.
+- **Attempts.** A row that is taken over because its relay died counts one attempt, as in `@eventferry/mssql`. On the other databases it does not.
+- **Batch size.** One claim takes at most 1,000 rows, even if `Relay::batch_size` is higher. The relay goes on with the next ones at once.
+- **No wake-ups.** The relay finds new rows at its next poll, after 200 ms at most by default. Change that with `Relay::poll_interval`.
+- **Half an emoji.** SQL Server also stores text that was cut inside a character, for example by `LEFT()` or by `slice()` in JavaScript. The store reads the broken half as `U+FFFD` (�) and sends the event. If it is written as an escape inside the JSON, see [difference 5](#where-the-rust-version-differs).
+- **What `tiberius` logs.** It logs every error of the server through `tracing`. Such a message can name a duplicate `message_id` or a value that is too long for its column, but not the payload. At the level `TRACE`, though, it logs every row it reads, payload included. Keep `tiberius` above that level, for example with the filter `tiberius=info`.
+
 ## Using it with the TypeScript packages
 
 The Rust and the TypeScript relays are interchangeable. For the same table they:
@@ -272,11 +331,12 @@ The Rust and the TypeScript relays are interchangeable. For the same table they:
 
 You can run a relay of each kind on one table at the same time. A row that failed under one relay can be finished by the other, and it keeps its attempt count and its place in the aggregate.
 
-This is tested. The [`interop/`](./interop) tests run the compiled Rust example next to the published npm packages (`@eventferry/core`, `@eventferry/postgres`, `@eventferry/mysql`, `@eventferry/kafka`, at the versions pinned in `interop/package.json`) on Postgres, MySQL, MariaDB and Redpanda. They check the same SQL, the same rows, the same Kafka messages (key, value bytes, headers, partition) and, on Postgres, the same dead-letter headers. They let both relays drain one table at once with no loss, duplicate or reordering. They show that a row which failed under one relay is finished by the other, keeping its retry state and its place in the aggregate, and that a claim older than 60 seconds is taken over. A row whose dead-letter copy cannot be sent stays in the outbox, retried after at most 30 seconds. The retry defaults and the other behavior listed above come from the code and its own tests. CI runs the interop tests on every change.
+This is tested. The [`interop/`](./interop) tests run the compiled Rust example next to the published npm packages (`@eventferry/core`, `@eventferry/postgres`, `@eventferry/mysql`, `@eventferry/mssql`, `@eventferry/kafka`, at the versions pinned in `interop/package.json`) on Postgres, MySQL, MariaDB, SQL Server and Redpanda. They check the same SQL, the same rows, the same Kafka messages (key, value bytes, headers, partition) and, on Postgres, the same dead-letter headers. They let both relays drain one table at once with no loss, duplicate or reordering. They show that a row which failed under one relay is finished by the other, keeping its retry state and its place in the aggregate, and that a claim older than 60 seconds is taken over. A row whose dead-letter copy cannot be sent stays in the outbox, retried after at most 30 seconds. The retry defaults and the other behavior listed above come from the code and its own tests. CI runs the interop tests on every change.
 
-Three things to keep in mind:
+Four things to keep in mind:
 
 - On MySQL and MariaDB, use `@eventferry/mysql` 3.5.1 or later. Older versions can claim two events of one aggregate at once while your service writes, and they can then arrive in the wrong order. That happens without the Rust relay too.
+- On SQL Server, use `@eventferry/mssql` 1.2.8 or later. A claim of an older version waits for every open transaction that has written an event, and its relay sends nothing in the meantime. The Rust relay goes on, except for rows that the waiting claim has locked.
 - Give every running instance its own `transactional_id`, TypeScript instances included. See [Delivery](#delivery).
 - In a row you wrote by hand, a header value that is not a string is sent as its JSON text. `{"retry": 3}` goes out as `"3"`.
 
@@ -288,7 +348,7 @@ Five differences are deliberate:
 2. **`dlq-error-class`** holds the name of the Rust error, for example `MessageSizeTooLarge`. JavaScript class names do not exist here.
 3. **`dlq-error-stack`** is not sent. Rust errors carry no stack. The TypeScript relay sends it only when `includeStackTraces` is on, which is off by default.
 4. **Header order** is not part of the contract. Rust writes headers in alphabetical order.
-5. **JSON deeper than 128 levels, and numbers that do not fit an `f64`** (such as `1e400`), cannot be decoded. That row is logged and marked `dead` without a dead-letter copy. The rest of its batch goes on. The log names the row id and the table, never the payload.
+5. **JSON deeper than 128 levels, numbers that do not fit an `f64`** (such as `1e400`), **and half an emoji as an escape** (`"\ud83d"`, which `JSON.stringify` writes for text cut inside the emoji) cannot be decoded. The TypeScript relay sends such a row. Here the row is logged and marked `dead` without a dead-letter copy. The rest of its batch goes on. The log names the row id and the table, never the payload.
 
 Three smaller ones change no message: `purge_done` treats `max_rows` as an exact limit, while TypeScript stops after the statement that reaches it; the dead-letter copies of a batch go out together instead of one by one; and records put back after a fence are due after 1 second instead of at once.
 

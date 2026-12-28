@@ -41,8 +41,8 @@
 //! * `kafka-ssl`, `kafka-ssl-vendored`: TLS and SCRAM for Kafka, with the system's or a vendored OpenSSL.
 //! * `kafka-zstd`: the `zstd` compression codec.
 //!
-//! The [README](https://github.com/Eventferry/rustferry#readme) covers installation, delivery
-//! guarantees, how to use the crate next to the TypeScript packages, and the Kafka settings.
+//! The [guide](https://eventferry.github.io/eventferry/rust/) has a page for each database,
+//! for delivery and errors, for the Kafka settings, and for the use next to the Node.js packages.
 
 use std::time::Duration;
 

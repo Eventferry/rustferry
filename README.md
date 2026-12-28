@@ -19,6 +19,13 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
 </p>
 
+<p align="center">
+  <a href="https://eventferry.github.io/eventferry/rust/">Guide</a> ·
+  <a href="https://eventferry.github.io/eventferry/rust/getting-started">Quick start</a> ·
+  <a href="https://eventferry.github.io/eventferry/rust/with-nodejs">Use with Node.js</a> ·
+  <a href="https://docs.rs/eventferry">API docs</a>
+</p>
+
 ## What is it?
 
 A service often saves data and then sends a Kafka message. The two steps can disagree. If the process crashes between them, the event is lost. If the message goes out first and the transaction rolls back, you have announced something that never happened.

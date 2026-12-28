@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.94"
 license = "MIT"
 description = "Transactional outbox for Postgres, MySQL, MariaDB, SQL Server and Kafka, wire-compatible with the eventferry npm packages."
+homepage = "https://eventferry.github.io/eventferry/rust/"
 repository = "https://github.com/Eventferry/rustferry"
 readme = "README.md"
 keywords = ["outbox", "kafka", "postgres", "mysql", "mssql"]

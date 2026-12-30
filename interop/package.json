@@ -13,7 +13,7 @@
     "@eventferry/core": "3.5.0",
     "@eventferry/kafka": "3.6.0",
     "@eventferry/mssql": "1.2.8",
-    "@eventferry/mysql": "3.5.1",
+    "@eventferry/mysql": "3.5.2",
     "@eventferry/postgres": "3.4.0"
   },
   "devDependencies": {

@@ -20,7 +20,7 @@
     "@testcontainers/postgresql": "^12.2.3",
     "@testcontainers/redpanda": "^12.2.3",
     "@types/mssql": "^12.3.2",
-    "@types/node": "^22.10.2",
+    "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
     "kafkajs": "^2.2.4",
     "mssql": "^12.8.9",
